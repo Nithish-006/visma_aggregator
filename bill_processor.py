@@ -306,7 +306,11 @@ def _client_for_key(api_key):
     if client is None:
         client = genai.Client(
             api_key=api_key,
-            http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_MS),
+            # api_version pinned: JSON mode (response_mime_type) exists only on
+            # v1beta. A newer SDK defaulting to v1 failed EVERY call on prod with
+            # 400 "JSON mode is not enabled for api version v1".
+            http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_MS,
+                                           api_version='v1beta'),
         )
         _client_cache[api_key] = client
     return client
@@ -573,10 +577,27 @@ def run_model_chain(contents, label="", deadline=None):
     ordered = [keys[(start + i) % n] for i in range(n)]
     last_error = None
 
-    for model in GEMINI_MODELS:
-        model_name = get_model_display_name(model)
+    # ROUNDS, not per-model retries. Each model has its own capacity pool, so
+    # when one is 503-overloaded the next is often fine (2026-11-30: every 3.x
+    # Flash was overloaded while 2.5-flash answered in 1s). The old loop backed
+    # off on each model in turn and burned the whole deadline before reaching
+    # the one that worked. Now an overloaded/throttled model hands over to the
+    # next model at once; only after a full round with no success do we back
+    # off and retry the still-retryable models.
+    retryable = list(GEMINI_MODELS)
+    for attempt in range(MODEL_RETRIES):
+        if attempt:
+            wait = min(BACKOFF_BASE_SECONDS * (2 ** (attempt - 1)), BACKOFF_MAX_SECONDS)
+            if deadline is not None and time.monotonic() + wait >= deadline:
+                print(f"[!] No time left for another model round{label}")
+                break
+            print(f"[!] All models busy{label} — backoff round "
+                  f"{attempt}/{MODEL_RETRIES - 1} in {wait:.1f}s...")
+            time.sleep(wait)
 
-        for attempt in range(MODEL_RETRIES):
+        still_retryable = []
+        for model in retryable:
+            model_name = get_model_display_name(model)
             if deadline is not None and time.monotonic() >= deadline:
                 print(f"[!] Extraction deadline reached{label} — stopping model chain")
                 return None, None, (last_error or 'Extraction timed out')
@@ -584,8 +605,8 @@ def run_model_chain(contents, label="", deadline=None):
             # One pass over every key. A rate-limited/bad key fails over to the
             # next key immediately; a hard error jumps straight to the next model.
             next_model = False        # 404/parse/other -> stop trying this model
-            saw_rate = False          # a backoff round may free per-minute quota
-            got_overloaded = False    # 503 -> backoff on the same key/model
+            saw_rate = False          # a later round may free per-minute quota
+            got_overloaded = False    # 503 -> retry this model next round
 
             for k_off in range(n):
                 api_key = ordered[k_off]
@@ -639,26 +660,13 @@ def run_model_chain(contents, label="", deadline=None):
                     next_model = True
                     break
 
-            if next_model:
-                break
+            # Only a transient overload or a per-minute rate cap is worth another
+            # round; 404/parse/auth-on-every-key failures are stable.
+            if not next_model and (saw_rate or got_overloaded):
+                still_retryable.append(model)
 
-            # No key succeeded and it wasn't a hard error. Backoff only helps a
-            # transient overload or a per-minute rate cap — not stable failures.
-            if not (saw_rate or got_overloaded):
-                break
-            if attempt < MODEL_RETRIES - 1:
-                wait = min(BACKOFF_BASE_SECONDS * (2 ** attempt),
-                           BACKOFF_MAX_SECONDS)
-                # Never sleep past the deadline — bail to the fallback instead of
-                # burning the remaining budget waiting to retry.
-                if deadline is not None and time.monotonic() + wait >= deadline:
-                    print(f"[!] {model_name}{label} throttled but no time left to retry")
-                    break
-                tag = '503 overload' if got_overloaded else 'all keys rate-limited'
-                print(f"[!] {model_name}{label} {tag} — backoff "
-                      f"{attempt + 1}/{MODEL_RETRIES - 1} in {wait:.1f}s...")
-                time.sleep(wait)
-                continue
+        retryable = still_retryable
+        if not retryable:
             break
 
     return None, None, last_error
