@@ -458,7 +458,17 @@ def repair_json(text):
         return None
 
 
-def generate_and_parse(client, model, model_name, contents, empty_retries=1):
+def _config_with_timeout(timeout_ms):
+    """GENERATION_CONFIG with a per-call timeout (api_version kept explicit)."""
+    if not timeout_ms:
+        return GENERATION_CONFIG
+    return GENERATION_CONFIG.model_copy(update={
+        'http_options': types.HttpOptions(timeout=int(timeout_ms), api_version='v1beta'),
+    })
+
+
+def generate_and_parse(client, model, model_name, contents, empty_retries=1,
+                       timeout_ms=None):
     """
     Run one Gemini extraction call and parse the JSON result.
 
@@ -473,7 +483,7 @@ def generate_and_parse(client, model, model_name, contents, empty_retries=1):
         response = client.models.generate_content(
             model=model,
             contents=contents,
-            config=GENERATION_CONFIG,
+            config=_config_with_timeout(timeout_ms),
         )
         text, empty_reason = extract_response_text(response)
 
@@ -513,6 +523,56 @@ def generate_and_parse(client, model, model_name, contents, empty_retries=1):
 MODEL_RETRIES = 4
 BACKOFF_BASE_SECONDS = 1.5   # waits: 1.5s, 3s, 6s
 BACKOFF_MAX_SECONDS = 8.0
+
+# OVERLOAD MEMORY. During a Gemini demand spike an overloaded model often does
+# not fail fast with 503 — it HANGS until our per-call timeout and comes back
+# as 504 DEADLINE_EXCEEDED (measured 2026-11-30: 90s per hung call, while real
+# extractions took 19-46s). Two hangs ate the whole budget, and every file in a
+# batch paid the same toll. So a model that just overloaded is remembered for
+# OVERLOAD_COOLDOWN_SECONDS and tried LAST (never skipped) by later requests in
+# this worker; a success clears it immediately.
+OVERLOAD_COOLDOWN_SECONDS = float(os.environ.get('OVERLOAD_COOLDOWN_SECONDS', '300'))
+_overloaded_until = {}
+_overload_lock = threading.Lock()
+
+# While other models are still queued, a call gets at most NON_FINAL_CALL_
+# TIMEOUT_SECONDS (successful calls measured 19-46s, hangs run to the cap), and
+# FALLBACK_RESERVE_SECONDS is held back so one hang can't starve the fallbacks.
+# The last model in line gets the full GEMINI_TIMEOUT_MS.
+NON_FINAL_CALL_TIMEOUT_SECONDS = float(os.environ.get('NON_FINAL_CALL_TIMEOUT_SECONDS', '60'))
+FALLBACK_RESERVE_SECONDS = float(os.environ.get('FALLBACK_RESERVE_SECONDS', '60'))
+MIN_CALL_TIMEOUT_SECONDS = 25.0
+
+
+def _mark_overloaded(model):
+    with _overload_lock:
+        _overloaded_until[model] = time.monotonic() + OVERLOAD_COOLDOWN_SECONDS
+
+
+def _clear_overloaded(model):
+    with _overload_lock:
+        _overloaded_until.pop(model, None)
+
+
+def _model_order():
+    """GEMINI_MODELS with currently-overloaded models moved to the back."""
+    now = time.monotonic()
+    with _overload_lock:
+        hot = {m for m, t in _overloaded_until.items() if t > now}
+    return [m for m in GEMINI_MODELS if m not in hot] + \
+           [m for m in GEMINI_MODELS if m in hot]
+
+
+def _call_timeout_ms(deadline, models_left_after):
+    """Per-call timeout: the normal cap, shrunk so queued models keep a share."""
+    cap = GEMINI_TIMEOUT_MS / 1000.0
+    if deadline is None:
+        return int(cap * 1000)
+    remaining = deadline - time.monotonic()
+    if models_left_after:
+        cap = min(cap, NON_FINAL_CALL_TIMEOUT_SECONDS)
+        remaining -= FALLBACK_RESERVE_SECONDS
+    return int(max(MIN_CALL_TIMEOUT_SECONDS, min(cap, remaining)) * 1000)
 
 
 def classify_error(error_str):
@@ -584,7 +644,7 @@ def run_model_chain(contents, label="", deadline=None):
     # the one that worked. Now an overloaded/throttled model hands over to the
     # next model at once; only after a full round with no success do we back
     # off and retry the still-retryable models.
-    retryable = list(GEMINI_MODELS)
+    retryable = _model_order()
     for attempt in range(MODEL_RETRIES):
         if attempt:
             wait = min(BACKOFF_BASE_SECONDS * (2 ** (attempt - 1)), BACKOFF_MAX_SECONDS)
@@ -596,8 +656,9 @@ def run_model_chain(contents, label="", deadline=None):
             time.sleep(wait)
 
         still_retryable = []
-        for model in retryable:
+        for m_idx, model in enumerate(retryable):
             model_name = get_model_display_name(model)
+            models_left_after = len(retryable) - m_idx - 1
             if deadline is not None and time.monotonic() >= deadline:
                 print(f"[!] Extraction deadline reached{label} — stopping model chain")
                 return None, None, (last_error or 'Extraction timed out')
@@ -614,9 +675,11 @@ def run_model_chain(contents, label="", deadline=None):
                 try:
                     print(f"[*] Trying {model_name}{key_tag}{label}...")
                     data, parse_error = generate_and_parse(
-                        _client_for_key(api_key), model, model_name, contents
+                        _client_for_key(api_key), model, model_name, contents,
+                        timeout_ms=_call_timeout_ms(deadline, models_left_after),
                     )
                     if data is not None:
+                        _clear_overloaded(model)
                         return data, model_name, None
 
                     # Parseable-but-empty is not a transport blip — already
@@ -646,6 +709,7 @@ def run_model_chain(contents, label="", deadline=None):
                         # Server-side overload is the same across keys — don't
                         # burn the other keys on it; back off on this model.
                         got_overloaded = True
+                        _mark_overloaded(model)
                         print(f"[!] {model_name}{key_tag}{label} 503/overload")
                         break
 
