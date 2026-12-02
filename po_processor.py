@@ -23,7 +23,20 @@ from PIL import Image
 # never again drift apart (this module previously pinned nonexistent models and
 # used a SINGLE, now-banned API key with no rotation, so PO extraction failed
 # 100% of the time). See bill_processor.GEMINI_MODELS for the chain rationale.
-from bill_processor import run_model_chain, get_gemini_api_keys
+#
+# It must also share the runner's SAFETY RAILS, not just the runner: a
+# deadline (EXTRACTION_DEADLINE_SECONDS) and the non-Gemini OpenRouter
+# fallback. Without a deadline, a Gemini overload spike — where models hang to
+# the 90s per-call cap instead of failing fast — let the chain run past
+# gunicorn's 300s timeout, so the worker was killed mid-upload and the PO was
+# never even recorded as 'failed' (seen 2026-12-02 on the Thirumavalavan PO).
+import time
+from io import BytesIO
+
+from bill_processor import (
+    run_model_chain, get_gemini_api_keys, extract_with_openrouter,
+    rasterize_pdf_pages, EXTRACTION_DEADLINE_SECONDS,
+)
 
 IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp'}
 
@@ -217,17 +230,49 @@ def extract_po(file_path, filename=None):
     # multi-key round-robin with per-key-404 failover, timeout and backoff.
     # It returns already-parsed JSON (run in JSON mode), which we normalize into
     # the PO gist shape.
+    deadline = time.monotonic() + EXTRACTION_DEADLINE_SECONDS
     data, model_name, last_error = run_model_chain(
-        contents, label=f" for PO {filename}")
+        contents, label=f" for PO {filename}", deadline=deadline)
 
-    if data is not None:
-        try:
-            gist = _normalize_po_data(data)
-        except Exception as e:
-            return {'success': False, 'error': f'Could not normalize PO data: {e}'}
-        print(f"[+] {model_name} extracted PO: total_value={gist['total_value']}, "
-              f"client={gist['client_name']!r}")
-        return {'success': True, 'data': gist, 'model': model_name}
+    if data is None:
+        # Whole Gemini chain failed — last-resort non-Gemini fallback, but only
+        # if the budget still has room for it.
+        if time.monotonic() >= deadline:
+            print("[!] No time left for OpenRouter fallback (PO)")
+            return {'success': False, 'error': last_error or 'Extraction timed out'}
+        print("[!] All Gemini models failed for PO — trying OpenRouter fallback...")
+        or_data, or_model, or_error = extract_with_openrouter(
+            _page_images(file_path, ext), PO_EXTRACTION_PROMPT,
+            label=f" for PO {filename}", deadline=deadline)
+        if or_data is None:
+            print("[!] All models failed for PO extraction (Gemini + OpenRouter)")
+            combined = ' | '.join(
+                p for p in (f"Gemini: {last_error}" if last_error else None,
+                            f"OpenRouter: {or_error}" if or_error else None) if p
+            ) or 'All models failed'
+            return {'success': False, 'error': combined}
+        data, model_name = or_data, or_model
 
-    print("[!] All Gemini models failed for PO extraction")
-    return {'success': False, 'error': last_error or 'All models failed'}
+    try:
+        gist = _normalize_po_data(data)
+    except Exception as e:
+        return {'success': False, 'error': f'Could not normalize PO data: {e}'}
+    print(f"[+] {model_name} extracted PO: total_value={gist['total_value']}, "
+          f"client={gist['client_name']!r}")
+    return {'success': True, 'data': gist, 'model': model_name}
+
+
+def _page_images(file_path, ext):
+    """PNG bytes per page for the image-only OpenRouter fallback ([] if none)."""
+    try:
+        if ext == '.pdf':
+            return rasterize_pdf_pages(file_path) or []
+        img = Image.open(file_path)
+        if img.mode in ('RGBA', 'LA', 'P'):
+            img = img.convert('RGB')
+        buf = BytesIO()
+        img.save(buf, format='PNG')
+        return [buf.getvalue()]
+    except Exception as e:
+        print(f"[!] Could not prepare page images for OpenRouter: {e}")
+        return []

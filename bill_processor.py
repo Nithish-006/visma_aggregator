@@ -468,7 +468,7 @@ def _config_with_timeout(timeout_ms):
 
 
 def generate_and_parse(client, model, model_name, contents, empty_retries=1,
-                       timeout_ms=None):
+                       timeout_ms=None, deadline=None):
     """
     Run one Gemini extraction call and parse the JSON result.
 
@@ -498,6 +498,14 @@ def generate_and_parse(client, model, model_name, contents, empty_retries=1,
                     return repaired, None
                 return None, f'Failed to parse response: {e}'
 
+        # The retry is a whole second call: only make it if the budget can
+        # still hold one, and never give it longer than what is left.
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining < MIN_CALL_TIMEOUT_SECONDS:
+                return None, f'Empty response from model ({empty_reason})'
+            if timeout_ms:
+                timeout_ms = min(timeout_ms, int(remaining * 1000))
         if attempt < empty_retries:
             attempt += 1
             print(f"[!] {model_name} returned no text ({empty_reason}); "
@@ -677,6 +685,7 @@ def run_model_chain(contents, label="", deadline=None):
                     data, parse_error = generate_and_parse(
                         _client_for_key(api_key), model, model_name, contents,
                         timeout_ms=_call_timeout_ms(deadline, models_left_after),
+                        deadline=deadline,
                     )
                     if data is not None:
                         _clear_overloaded(model)
@@ -780,7 +789,12 @@ def _png_data_url(png_bytes):
     return f"data:image/png;base64,{b64}"
 
 
-def extract_with_openrouter(images, prompt_text, label=""):
+OPENROUTER_TIMEOUT_SECONDS = 90.0
+# Below this much budget an OpenRouter vision call can't realistically finish.
+OPENROUTER_MIN_SECONDS = 20.0
+
+
+def extract_with_openrouter(images, prompt_text, label="", deadline=None):
     """
     Last-resort extraction via a non-Gemini vision model on OpenRouter.
 
@@ -804,7 +818,7 @@ def extract_with_openrouter(images, prompt_text, label=""):
         client = OpenAI(
             base_url='https://openrouter.ai/api/v1',
             api_key=api_key,
-            timeout=90,
+            timeout=OPENROUTER_TIMEOUT_SECONDS,
         )
     except Exception as e:
         return None, None, f'Could not init OpenRouter client: {e}'
@@ -819,6 +833,16 @@ def extract_with_openrouter(images, prompt_text, label=""):
     last_error = None
     for model in get_openrouter_models():
         for attempt in range(2):  # one transient retry, then next model
+            # Stay inside the caller's extraction budget: the fallback runs
+            # last, so without this cap it alone could outlast gunicorn's
+            # timeout (2 tries x 90s on top of a nearly spent Gemini chain).
+            call_timeout = OPENROUTER_TIMEOUT_SECONDS
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining < OPENROUTER_MIN_SECONDS:
+                    print(f"[!] OpenRouter fallback{label}: no time left in budget")
+                    return None, None, (last_error or 'Extraction timed out')
+                call_timeout = min(call_timeout, remaining)
             try:
                 print(f"[*] OpenRouter fallback{label}: trying {model}...")
                 resp = client.chat.completions.create(
@@ -826,6 +850,7 @@ def extract_with_openrouter(images, prompt_text, label=""):
                     messages=messages,
                     temperature=0,
                     max_tokens=OPENROUTER_MAX_TOKENS,
+                    timeout=call_timeout,
                 )
                 text = resp.choices[0].message.content if resp.choices else None
                 if not (text and text.strip()):
@@ -920,7 +945,8 @@ def extract_from_image(image_path):
     print("[!] All Gemini models failed — trying OpenRouter fallback...")
     buf = BytesIO()
     img.save(buf, format='PNG')
-    or_data, or_model, or_error = extract_with_openrouter([buf.getvalue()], EXTRACTION_PROMPT)
+    or_data, or_model, or_error = extract_with_openrouter(
+        [buf.getvalue()], EXTRACTION_PROMPT, deadline=deadline)
     if or_data is not None:
         line_items = or_data.get('line_items', [])
         print(f"[+] {or_model} extracted {len(line_items)} line items successfully")
@@ -1056,7 +1082,7 @@ def extract_from_pdf(pdf_path, page_count=None):
         return {'success': False, 'error': last_error or 'Extraction timed out'}
     print("[!] All Gemini models failed for PDF — trying OpenRouter fallback...")
     or_data, or_model, or_error = extract_with_openrouter(
-        or_images, pdf_prompt, label=" for PDF"
+        or_images, pdf_prompt, label=" for PDF", deadline=deadline
     )
     if or_data is not None:
         line_items = or_data.get('line_items', [])
