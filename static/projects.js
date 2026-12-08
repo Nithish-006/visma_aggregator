@@ -120,12 +120,11 @@
     const isClosed = (p) => p.is_inactive === true || p.is_inactive === 1;
 
     // Top-of-page filter. One bucket at a time, mapped onto the same sections
-    // renderList already builds: "ongoing/designs/others" are the active
-    // type buckets ("ongoing" = open projects only; designs/others include
-    // their closed entries), "closed" is every closed entry whatever its type,
-    // and "all" is everything. Closed entries are always shown inside their
-    // type's section, never in a section of their own.
-    const FILTER_LABELS = { ongoing: 'ongoing', closed: 'closed', designs: 'design', others: 'other' };
+    // renderList already builds: "ongoing" = open projects only, "designs" /
+    // "others" = that whole type, "all" = everything. There is no closed
+    // filter or section: a closed entry sits in its own type's section, in
+    // number order, marked by its Closed badge.
+    const FILTER_LABELS = { ongoing: 'ongoing', designs: 'design', others: 'other' };
     let activeFilter = 'all';
     // The subset a given filter shows. Kept beside renderList so the pill
     // counts and the rendered sections can't disagree about a bucket.
@@ -134,7 +133,6 @@
             case 'ongoing': return projects.filter(p => !isClosed(p) && projectTypeOf(p) === 'project');
             case 'designs': return projects.filter(p => projectTypeOf(p) === 'design');
             case 'others':  return projects.filter(p => projectTypeOf(p) === 'other');
-            case 'closed':  return projects.filter(isClosed);
             default:        return projects.slice();
         }
     }
@@ -319,7 +317,6 @@
         const counts = {
             all: projects.length,
             ongoing: projectsForFilter('ongoing').length,
-            closed: projectsForFilter('closed').length,
             designs: projectsForFilter('designs').length,
             others: projectsForFilter('others').length,
         };

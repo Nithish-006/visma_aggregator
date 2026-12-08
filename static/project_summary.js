@@ -495,11 +495,10 @@
     ];
 
     // Landing filter — mirrors the registry page: one bucket at a time.
-    // "ongoing" = open projects only; designs/others include their closed
-    // entries; "closed" is every closed entry whatever its type; "all" is
-    // everything. Closed entries always sit inside their own type's section,
-    // in number order, never in a section of their own.
-    const FILTER_LABELS = { ongoing: 'ongoing', closed: 'closed', designs: 'design', others: 'other' };
+    // "ongoing" = open projects only, "designs" / "others" = that whole type,
+    // "all" = everything. There is no closed filter or section: a closed
+    // entry sits in its own type's section, in number order, badged Closed.
+    const FILTER_LABELS = { ongoing: 'ongoing', designs: 'design', others: 'other' };
     const isCardClosed = (c) => c.is_inactive === true || c.is_inactive === 1;
     const cardTypeOf = (c) => c.project_type || 'project';
     let activeTypeFilter = 'all';
@@ -509,7 +508,6 @@
             case 'ongoing': return state.registryCards.filter(c => !isCardClosed(c) && cardTypeOf(c) === 'project');
             case 'designs': return state.registryCards.filter(c => cardTypeOf(c) === 'design');
             case 'others':  return state.registryCards.filter(c => cardTypeOf(c) === 'other');
-            case 'closed':  return state.registryCards.filter(isCardClosed);
             default:        return state.registryCards.slice();
         }
     }
@@ -518,7 +516,6 @@
         const counts = {
             all: state.registryCards.length,
             ongoing: cardsForFilter('ongoing').length,
-            closed: cardsForFilter('closed').length,
             designs: cardsForFilter('designs').length,
             others: cardsForFilter('others').length,
         };
