@@ -495,9 +495,10 @@
     ];
 
     // Landing filter — mirrors the registry page: one bucket at a time.
-    // "ongoing/designs/others" are the active type buckets, "closed" is every
-    // inactive entry regardless of type (closed wins over a row's type), and
-    // "all" restores the full grouped view.
+    // "ongoing" = open projects only; designs/others include their closed
+    // entries; "closed" is every closed entry whatever its type; "all" is
+    // everything. Closed entries always sit inside their own type's section,
+    // in number order, never in a section of their own.
     const FILTER_LABELS = { ongoing: 'ongoing', closed: 'closed', designs: 'design', others: 'other' };
     const isCardClosed = (c) => c.is_inactive === true || c.is_inactive === 1;
     const cardTypeOf = (c) => c.project_type || 'project';
@@ -506,8 +507,8 @@
     function cardsForFilter(filter) {
         switch (filter) {
             case 'ongoing': return state.registryCards.filter(c => !isCardClosed(c) && cardTypeOf(c) === 'project');
-            case 'designs': return state.registryCards.filter(c => !isCardClosed(c) && cardTypeOf(c) === 'design');
-            case 'others':  return state.registryCards.filter(c => !isCardClosed(c) && cardTypeOf(c) === 'other');
+            case 'designs': return state.registryCards.filter(c => cardTypeOf(c) === 'design');
+            case 'others':  return state.registryCards.filter(c => cardTypeOf(c) === 'other');
             case 'closed':  return state.registryCards.filter(isCardClosed);
             default:        return state.registryCards.slice();
         }
@@ -605,7 +606,7 @@
             <button type="button" class="ps-proj-card${isCardClosed(c) ? ' is-closed' : ''}" data-display="${escapeHtml(c.display)}"
                     data-title="${c.id} − ${escapeHtml(c.stem_name)}">
                 <div class="ps-proj-card-main">
-                    <span class="ps-proj-card-id">${c.id}</span>
+                    <span class="ps-proj-card-tags"><span class="ps-proj-card-id">${c.id}</span>${isCardClosed(c) ? '<span class="ps-proj-card-closed">Closed</span>' : ''}</span>
                     <span class="ps-proj-card-name">${escapeHtml(c.stem_name)}</span>
                 </div>
                 ${finBlock}
@@ -613,13 +614,31 @@
             </button>`;
     }
 
-    function landingSectionHtml(title, sub, variant, items) {
-        return `<section class="ps-proj-section ps-proj-section--${variant}">
-            <div class="ps-proj-section-head">
-                <h2 class="ps-proj-section-title">${title} <span class="ps-proj-count">${items.length}</span></h2>
-                <span class="ps-proj-sub">${sub}</span>
-            </div>
-            <div class="ps-proj-grid">${items.map(landingCardHtml).join('')}</div>
+    // Whether a foldable section is folded. The key is shared with the
+    // registry page, so folding Others on one folds it on the other.
+    const collapseKey = (variant) => `proj.section.${variant}.collapsed`;
+    function isSectionCollapsed(variant, defaultCollapsed) {
+        try {
+            const v = localStorage.getItem(collapseKey(variant));
+            return v === null ? defaultCollapsed : v === '1';
+        } catch (_) { return defaultCollapsed; }
+    }
+
+    function landingSectionHtml(title, sub, variant, items, opts = {}) {
+        const titleHtml = `<h2 class="ps-proj-section-title">${title} <span class="ps-proj-count">${items.length}</span></h2>
+                <span class="ps-proj-sub">${sub}</span>`;
+        const gridId = `ps-proj-grid-${variant}`;
+        const head = opts.collapsible
+            ? `<button type="button" class="ps-proj-section-head ps-proj-section-head--toggle"
+                       data-collapse="${variant}" aria-controls="${gridId}"
+                       aria-expanded="${opts.collapsed ? 'false' : 'true'}">
+                ${titleHtml}
+                <svg class="ps-proj-section-chevron" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+               </button>`
+            : `<div class="ps-proj-section-head">${titleHtml}</div>`;
+        return `<section class="ps-proj-section ps-proj-section--${variant}${opts.collapsed ? ' is-collapsed' : ''}">
+            ${head}
+            <div class="ps-proj-grid" id="${gridId}"${opts.collapsed ? ' hidden' : ''}>${items.map(landingCardHtml).join('')}</div>
         </section>`;
     }
 
@@ -630,31 +649,36 @@
             wrap.innerHTML = '<div class="ps-empty">No projects in the registry yet. Add them on the Projects page first.</div>';
             return;
         }
-        const showType = (key) =>
-            activeTypeFilter === 'all' ||
-            (activeTypeFilter === 'ongoing' && key === 'project') ||
-            (activeTypeFilter === 'designs' && key === 'design') ||
-            (activeTypeFilter === 'others' && key === 'other');
-        const showClosed = activeTypeFilter === 'all' || activeTypeFilter === 'closed';
-
-        // Active entries grouped by type bucket…
+        // The filter picks the cards; they are then grouped by type, each
+        // section in number order with closed cards in place.
+        const shown = cardsForFilter(activeTypeFilter);
         let html = '';
         TYPE_SECTIONS.forEach(sec => {
-            if (!showType(sec.key)) return;
-            const items = state.registryCards.filter(c => !isCardClosed(c) && cardTypeOf(c) === sec.key);
-            if (items.length) html += landingSectionHtml(sec.title, sec.sub, sec.variant, items);
+            const items = shown.filter(c => cardTypeOf(c) === sec.key).sort((a, b) => b.id - a.id);
+            if (!items.length) return;
+            // Others folds (folded by default); its own pill always shows it open.
+            const collapsible = sec.key === 'other' && activeTypeFilter !== 'others';
+            html += landingSectionHtml(sec.title, sec.sub, sec.variant, items, {
+                collapsible,
+                collapsed: collapsible && isSectionCollapsed(sec.variant, true),
+            });
         });
-        // …then a single Closed section for every inactive entry.
-        if (showClosed) {
-            const closed = state.registryCards.filter(isCardClosed);
-            if (closed.length) html += landingSectionHtml('Closed', 'Inactive / completed — kept for reference', 'closed', closed);
-        }
         wrap.innerHTML = html
             || `<div class="ps-empty">No ${FILTER_LABELS[activeTypeFilter] || ''} projects to show.</div>`;
     }
 
     function bindLandingEvents() {
         document.getElementById('ps-cards').addEventListener('click', (e) => {
+            const toggle = e.target.closest('[data-collapse]');
+            if (toggle) {
+                const section = toggle.closest('.ps-proj-section');
+                const collapsed = !section.classList.contains('is-collapsed');
+                section.classList.toggle('is-collapsed', collapsed);
+                toggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+                section.querySelector('.ps-proj-grid').hidden = collapsed;
+                try { localStorage.setItem(collapseKey(toggle.dataset.collapse), collapsed ? '1' : '0'); } catch (_) {}
+                return;
+            }
             const card = e.target.closest('.ps-proj-card');
             if (card) openProject(card.dataset.display, card.dataset.title);
         });

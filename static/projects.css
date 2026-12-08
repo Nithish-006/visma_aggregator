@@ -1558,11 +1558,12 @@ html, body {
     color: var(--proj-text-muted);
     background: rgba(107, 114, 128, 0.20);
 }
+/* Closed cards now sit among the open ones in their own section, so they are
+   told apart by the grey tile and the Closed badge, not by fading: an opacity
+   fade would take their text below the 4.5:1 the palette guarantees. */
 .project-card.is-closed {
     --tile-rgb: 107, 114, 128;
-    opacity: 0.62;
 }
-.project-card.is-closed:hover { opacity: 0.85; }
 .project-po-badge.closed {
     background: rgba(107, 114, 128, 0.24);
     color: var(--proj-text-muted);
@@ -2236,3 +2237,40 @@ html, body {
     gap: 0.5rem;
 }
 .proj-identity-actions.hidden { display: none; }
+
+/* ── Collapsible section (Others) ────────────────────────
+   The head is a real <button> so it is reachable and announced; reset to look
+   exactly like the static head, plus a chevron that turns when folded. */
+.proj-section-head--toggle {
+    width: 100%;
+    font: inherit;
+    color: inherit;
+    text-align: left;
+    background: none;
+    border: 0;
+    border-bottom: 1px solid var(--proj-border);
+    border-radius: 0;
+    padding: 0 0 0.5rem;
+    cursor: pointer;
+}
+.proj-section--others .proj-section-head--toggle { border-bottom-color: #A16207; }
+.proj-section-head--toggle:hover .proj-section-title { color: var(--proj-accent-strong); }
+.proj-section-head--toggle:focus-visible {
+    outline: 2px solid var(--proj-accent-strong);
+    outline-offset: 3px;
+    border-radius: 6px;
+}
+.proj-section-chevron {
+    margin-left: auto;
+    align-self: center;
+    flex: none;
+    color: var(--proj-text-muted);
+    transition: transform 0.2s ease;
+}
+.proj-section.is-collapsed .proj-section-chevron { transform: rotate(-90deg); }
+.proj-section.is-collapsed .proj-section-head { margin-bottom: 0; }
+@media (prefers-reduced-motion: reduce) {
+    .proj-section-chevron { transition: none; }
+}
+/* .proj-section-grid sets display:grid, which beats the UA [hidden] rule. */
+.proj-section-grid[hidden] { display: none; }

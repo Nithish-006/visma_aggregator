@@ -121,9 +121,10 @@
 
     // Top-of-page filter. One bucket at a time, mapped onto the same sections
     // renderList already builds: "ongoing/designs/others" are the active
-    // type buckets, "closed" is every inactive entry regardless of type, and
-    // "all" restores the full grouped view. A closed design counts as closed,
-    // not as a design — closed wins, matching where the row is shown.
+    // type buckets ("ongoing" = open projects only; designs/others include
+    // their closed entries), "closed" is every closed entry whatever its type,
+    // and "all" is everything. Closed entries are always shown inside their
+    // type's section, never in a section of their own.
     const FILTER_LABELS = { ongoing: 'ongoing', closed: 'closed', designs: 'design', others: 'other' };
     let activeFilter = 'all';
     // The subset a given filter shows. Kept beside renderList so the pill
@@ -131,8 +132,8 @@
     function projectsForFilter(filter) {
         switch (filter) {
             case 'ongoing': return projects.filter(p => !isClosed(p) && projectTypeOf(p) === 'project');
-            case 'designs': return projects.filter(p => !isClosed(p) && projectTypeOf(p) === 'design');
-            case 'others':  return projects.filter(p => !isClosed(p) && projectTypeOf(p) === 'other');
+            case 'designs': return projects.filter(p => projectTypeOf(p) === 'design');
+            case 'others':  return projects.filter(p => projectTypeOf(p) === 'other');
             case 'closed':  return projects.filter(isClosed);
             default:        return projects.slice();
         }
@@ -266,10 +267,20 @@
         return card;
     }
 
-    function renderSection(title, subtitle, items, variant) {
+    // A collapsible section's head is a button; whether it is open is
+    // remembered per section across visits (localStorage).
+    const collapseKey = (variant) => `proj.section.${variant}.collapsed`;
+    function isCollapsed(variant, defaultCollapsed) {
+        try {
+            const v = localStorage.getItem(collapseKey(variant));
+            return v === null ? defaultCollapsed : v === '1';
+        } catch (_) { return defaultCollapsed; }
+    }
+
+    function renderSection(title, subtitle, items, variant, opts = {}) {
         const section = document.createElement('section');
         section.className = 'proj-section' + (variant ? ` proj-section--${variant}` : '');
-        const head = document.createElement('div');
+        const head = document.createElement(opts.collapsible ? 'button' : 'div');
         head.className = 'proj-section-head';
         head.innerHTML = `
             <h2 class="proj-section-title">${title} <span class="proj-section-count">${items.length}</span></h2>
@@ -278,8 +289,27 @@
         section.appendChild(head);
         const grid = document.createElement('div');
         grid.className = 'proj-section-grid';
+        grid.id = `proj-section-grid-${variant}`;
         items.forEach(p => grid.appendChild(buildCard(p)));
         section.appendChild(grid);
+        if (opts.collapsible) {
+            head.type = 'button';
+            head.classList.add('proj-section-head--toggle');
+            head.setAttribute('aria-controls', grid.id);
+            head.insertAdjacentHTML('beforeend',
+                `<svg class="proj-section-chevron" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>`);
+            const apply = (collapsed) => {
+                section.classList.toggle('is-collapsed', collapsed);
+                head.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+                grid.hidden = collapsed;
+            };
+            apply(!!opts.collapsed);
+            head.addEventListener('click', () => {
+                const collapsed = !section.classList.contains('is-collapsed');
+                apply(collapsed);
+                try { localStorage.setItem(collapseKey(variant), collapsed ? '1' : '0'); } catch (_) {}
+            });
+        }
         return section;
     }
 
@@ -307,32 +337,22 @@
         }
 
         listEl.innerHTML = '';
-        // Which sections a filter reveals: "all" shows the whole grouped view,
-        // each other filter narrows to its one bucket.
-        const showType = (key) =>
-            activeFilter === 'all' ||
-            (activeFilter === 'ongoing' && key === 'project') ||
-            (activeFilter === 'designs' && key === 'design') ||
-            (activeFilter === 'others' && key === 'other');
-        const showClosed = activeFilter === 'all' || activeFilter === 'closed';
-
-        // Active entries first, grouped by type bucket…
+        // The filter picks the entries; they are then grouped by type. A closed
+        // entry stays in its own type's section, in number order, so the
+        // sequence of numbers reads unbroken; its card carries a Closed badge.
+        const shown = projectsForFilter(activeFilter);
         TYPE_SECTIONS.forEach(sec => {
-            if (!showType(sec.key)) return;
-            const items = projects.filter(p => !isClosed(p) && projectTypeOf(p) === sec.key);
-            if (items.length) {
-                listEl.appendChild(renderSection(sec.title, sec.sub, items, sec.variant));
-            }
+            const items = shown.filter(p => projectTypeOf(p) === sec.key)
+                               .sort((a, b) => b.id - a.id);
+            if (!items.length) return;
+            // Others folds away (closed by default); picking its own filter
+            // pill is an explicit ask to see it, so it opens there.
+            const collapsible = sec.key === 'other' && activeFilter !== 'others';
+            listEl.appendChild(renderSection(sec.title, sec.sub, items, sec.variant, {
+                collapsible,
+                collapsed: collapsible && isCollapsed(sec.variant, true),
+            }));
         });
-        // …then a single "Closed" section at the very bottom for every inactive
-        // entry, regardless of its type bucket.
-        if (showClosed) {
-            const closed = projects.filter(isClosed);
-            if (closed.length) {
-                listEl.appendChild(renderSection(
-                    'Closed', 'Inactive / completed — kept for reference', closed, 'closed'));
-            }
-        }
         // A filter can legitimately match nothing (e.g. no designs yet) — say so
         // rather than leaving a blank page that reads as a load failure.
         if (!listEl.children.length) {

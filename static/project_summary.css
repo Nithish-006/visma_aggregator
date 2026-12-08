@@ -1913,17 +1913,65 @@ tr.ps-cf-active td:first-child {
     background: rgba(245, 158, 11, 0.14);
 }
 
-/* Closed â€” muted grey; the cards read as archived, not active. */
-.ps-proj-section--closed .ps-proj-count {
+/* Closed cards sit among the open ones in their own type's section, in
+   number order: told apart by a grey tile and a Closed badge beside the
+   number, not by fading (a fade takes card text below 4.5:1). */
+.ps-proj-card.is-closed { --tile-rgb: 100, 116, 139; }
+.ps-proj-card.is-closed .ps-proj-card-id {
     color: var(--c-text-muted);
     background: rgba(100, 116, 139, 0.14);
 }
-.ps-proj-section--closed .ps-proj-card { --tile-rgb: 100, 116, 139; }
-.ps-proj-section--closed .ps-proj-card-id {
-    color: var(--c-text-muted);
-    background: rgba(100, 116, 139, 0.14);
+.ps-proj-card-tags {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
 }
-.ps-proj-card.is-closed { opacity: 0.85; }
+.ps-proj-card-closed {
+    font-size: 0.68rem;
+    font-weight: 700;
+    line-height: 1;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--c-text-muted);
+    border: 1px solid var(--c-border);
+    padding: 3px 8px;
+    border-radius: 999px;
+}
+
+/* Others folds behind its heading: the head is a real <button>, reset to
+   look like the static head, with a chevron that turns when folded. */
+.ps-proj-section-head--toggle {
+    width: 100%;
+    font: inherit;
+    color: inherit;
+    text-align: left;
+    background: none;
+    border: 0;
+    border-bottom: 1px solid var(--border-color);
+    border-radius: 0;
+    padding: 0 0 8px;
+    cursor: pointer;
+}
+.ps-proj-section-head--toggle:hover .ps-proj-section-title { color: var(--accent-color); }
+.ps-proj-section-head--toggle:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 3px;
+    border-radius: 6px;
+}
+.ps-proj-section-chevron {
+    margin-left: auto;
+    align-self: center;
+    flex: none;
+    color: var(--text-muted);
+    transition: transform 0.2s ease;
+}
+.ps-proj-section.is-collapsed .ps-proj-section-chevron { transform: rotate(-90deg); }
+.ps-proj-section.is-collapsed .ps-proj-section-head { margin-bottom: 0; }
+/* .ps-proj-grid sets display:grid, which beats the UA [hidden] rule. */
+.ps-proj-grid[hidden] { display: none; }
+@media (prefers-reduced-motion: reduce) {
+    .ps-proj-section-chevron { transition: none; }
+}
 
 @media (max-width: 1140px) {
     .ps-proj-grid { grid-template-columns: repeat(3, 1fr); }
