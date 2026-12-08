@@ -396,6 +396,10 @@ def api_update_project(project_id):
 
     data = request.get_json(silent=True) or {}
 
+    # Number and/or name. Every row tagged "<id> - NAME" is rewritten with it.
+    if 'id' in data or 'stem_name' in data:
+        return _rename_project(project, data)
+
     # Overhead: a manually entered cost, independent of type/closed state.
     if 'overhead' in data:
         raw = data['overhead']
@@ -442,6 +446,100 @@ def api_update_project(project_id):
         return jsonify({'error': 'update_failed', 'message': err}), 500
 
     return jsonify({'success': True, 'project': db_manager.get_project(project_id)})
+
+
+def _parse_identity(project, data):
+    """(new_id, new_stem, error_response) from a rename request; either field
+    may be omitted to keep the current value."""
+    raw_id = data.get('id', project['id'])
+    try:
+        new_id = int(str(raw_id).strip())
+    except (TypeError, ValueError):
+        return None, None, (jsonify({'error': 'invalid_id',
+                                     'message': 'The number must be a whole number.'}), 400)
+    if new_id <= 0:
+        return None, None, (jsonify({'error': 'invalid_id',
+                                     'message': 'The number must be positive.'}), 400)
+    new_stem = ' '.join(str(data.get('stem_name', project['stem_name']) or '').split()).upper()
+    if not new_stem:
+        return None, None, (jsonify({'error': 'invalid_stem',
+                                     'message': 'The name cannot be empty.'}), 400)
+    return new_id, new_stem, None
+
+
+def _rename_project(project, data):
+    new_id, new_stem, err_resp = _parse_identity(project, data)
+    if err_resp:
+        return err_resp
+    old_id = project['id']
+    ok, err, report = db_manager.rename_project(old_id, new_id, new_stem)
+    if not ok:
+        if err == 'not_found':
+            return jsonify({'error': 'not_found'}), 404
+        if err == 'unchanged':
+            return jsonify({'error': 'unchanged', 'message': 'Nothing changed.'}), 400
+        if err == 'duplicate_id':
+            clash = db_manager.get_project(new_id)
+            return jsonify({'error': 'duplicate_id',
+                            'message': f"Number {new_id} is already "
+                                       f"'{clash['display'] if clash else new_id}'."}), 409
+        if err == 'id_in_use':
+            return jsonify({'error': 'id_in_use',
+                            'message': f"Rows in {report['table']} are already tagged "
+                                       f"'{new_id} - …' without a registry entry. Pick another "
+                                       f"number, or re-tag those rows first."}), 409
+        if err == 'duplicate_stem':
+            clash = db_manager.find_project_by_stem(new_stem)
+            return jsonify({'error': 'duplicate_stem',
+                            'message': f"'{new_stem}' is already used by number "
+                                       f"{clash['id'] if clash else '?'}."}), 409
+        return jsonify({'error': 'update_failed', 'message': err}), 500
+    print(f"[projects] renamed {report['old']!r} -> {report['new']!r}: "
+          f"tagged={report['tagged']} linked={report['linked']}")
+    return jsonify({'success': True, 'old_id': old_id, 'report': report,
+                    'project': db_manager.get_project(new_id)})
+
+
+@bp.route('/api/projects/<int:project_id>/rename-preview', methods=['GET'])
+@login_required
+def api_rename_preview(project_id):
+    """What changing this entry's number/name would touch. Read-only.
+
+    Query: ?id=<new number>&stem_name=<new name> (both optional).
+    """
+    project = db_manager.get_project(project_id)
+    if not project:
+        return jsonify({'error': 'not_found'}), 404
+    impact = db_manager.project_rename_impact(project_id) or {}
+    body = {'current': project['display'], **impact}
+    if 'id' in request.args or 'stem_name' in request.args:
+        new_id, new_stem, err_resp = _parse_identity(project, request.args)
+        if err_resp:
+            return err_resp
+        body['new'] = f"{new_id} - {new_stem}"
+        body['renumber'] = new_id != project_id
+        if body['renumber']:
+            clash = db_manager.get_project(new_id)
+            if clash:
+                body['conflict'] = f"Number {new_id} is already '{clash['display']}'."
+        stem_clash = db_manager.find_project_by_stem(new_stem)
+        if stem_clash and stem_clash['id'] != project_id:
+            body['conflict'] = f"'{new_stem}' is already used by number {stem_clash['id']}."
+        # Labour comes from the attendance app, which tags work with its own
+        # "<id> - NAME" strings and is joined to ours by the number — a number
+        # we can't rewrite there. Say how much would come loose.
+        if body['renumber']:
+            try:
+                from salary_api import is_configured, list_project_values
+                if is_configured():
+                    from helpers.projects import (parse_project_selection,
+                                                  project_value_matches_selection)
+                    sel = parse_project_selection(project['display'])
+                    body['labour_tags'] = [v for v in list_project_values()
+                                           if project_value_matches_selection(v, sel)]
+            except Exception as e:
+                print(f"[projects] rename preview: salary API unavailable: {e}")
+    return jsonify(body)
 
 
 def _payment_summary(project_id):

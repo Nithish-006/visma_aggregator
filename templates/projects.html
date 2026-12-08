@@ -13,7 +13,7 @@
     <!-- project_glance.* is shared with the project summary page and must load
          first: it owns the --proj-* aliases projects.css builds on. -->
     <link rel="stylesheet" href="{{ url_for('static', filename='project_glance.css') }}?v=14">
-    <link rel="stylesheet" href="{{ url_for('static', filename='projects.css') }}?v=25">
+    <link rel="stylesheet" href="{{ url_for('static', filename='projects.css') }}?v=26">
     <link rel="stylesheet" href="{{ url_for('static', filename='hig.css') }}?v=15">
     <link rel="stylesheet" href="{{ url_for('static', filename='glass.css') }}?v=7">
     <link rel="stylesheet" href="{{ url_for('static', filename='module_nav.css') }}?v=2">
@@ -166,6 +166,26 @@
 
                     <!-- ==== Edit panel (hidden until "Edit" clicked) ==== -->
                     <div id="detail-edit-panel" class="proj-edit-panel hidden">
+                        <!-- Number & name. Every row tagged "<id> - NAME" (bank, bills,
+                             sales, tracker) is rewritten with it, so the effect is
+                             counted and shown before anything is saved. -->
+                        <form id="detail-identity-form" class="proj-edit-row" novalidate>
+                            <div class="proj-edit-row-head">
+                                <span class="proj-field-label">Number &amp; name</span>
+                                <span id="detail-identity-status" class="proj-type-status"></span>
+                            </div>
+                            <div class="proj-split-row">
+                                <input id="detail-identity-id" class="proj-input proj-input-id" type="number" min="1" step="1" autocomplete="off" aria-label="Project number" required>
+                                <span class="proj-split-dash">−</span>
+                                <input id="detail-identity-stem" class="proj-input proj-input-stem" type="text" autocomplete="off" aria-label="Project name" required>
+                            </div>
+                            <p id="detail-identity-effect" class="proj-po-replace-effect hidden" aria-live="polite"></p>
+                            <div class="proj-identity-actions hidden" id="detail-identity-actions">
+                                <button type="button" id="detail-identity-cancel" class="proj-secondary-btn">Cancel</button>
+                                <button type="submit" id="detail-identity-save" class="proj-primary-btn">Save number &amp; name</button>
+                            </div>
+                        </form>
+
                         <div class="proj-edit-row">
                             <div class="proj-edit-row-head">
                                 <span class="proj-field-label">Type</span>
@@ -439,7 +459,7 @@
     <div id="proj-toast" class="proj-toast hidden"></div>
 
     <script src="{{ url_for('static', filename='project_glance.js') }}?v=13"></script>
-    <script src="{{ url_for('static', filename='projects.js') }}?v=22"></script>
+    <script src="{{ url_for('static', filename='projects.js') }}?v=23"></script>
     {{ mnav.panel(request.path) }}
     <script src="{{ url_for('static', filename='module_nav.js') }}?v=1"></script>
 </body>

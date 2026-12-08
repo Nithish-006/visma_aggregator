@@ -4012,6 +4012,177 @@ class DatabaseManager:
         except Exception as e:
             return False, str(e)
 
+    # ------------------------------------------------------------------
+    # Renaming / renumbering a registry entry
+    # ------------------------------------------------------------------
+    # Rows across the app point at a project by the TEXT tag "<id> - <STEM>"
+    # (matched on the "<id> -" prefix, see helpers.projects), not by a foreign
+    # key — so a new number or name has to be written into every tagged row, or
+    # those rows silently fall out of the project. The child ledgers DO hold a
+    # real FK (project_id -> projects.id, no ON UPDATE CASCADE), so a new number
+    # moves those too. Everything happens in one transaction.
+    PROJECT_TAG_TABLES = (
+        'axis_transactions', 'kvb_transactions', 'transactions',
+        'bill_invoices', 'bill_project_allocations', 'sales_invoices',
+        'personal_transactions',
+    )
+
+    @staticmethod
+    def _project_tag_regex(project_id: int) -> str:
+        # "4 - KVB" / "4-KVB" / " 4 -KVB", but never "45 - X".
+        return rf'^[[:space:]]*{int(project_id)}[[:space:]]*-'
+
+    def _project_fk_tables(self, cursor) -> List[str]:
+        cursor.execute(
+            "SELECT DISTINCT TABLE_NAME FROM information_schema.KEY_COLUMN_USAGE "
+            "WHERE TABLE_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME = 'projects' "
+            "AND REFERENCED_COLUMN_NAME = 'id' AND COLUMN_NAME = 'project_id'"
+        )
+        return [r[0] for r in cursor.fetchall()]
+
+    def _project_tag_tables(self, cursor) -> List[str]:
+        cursor.execute(
+            "SELECT TABLE_NAME FROM information_schema.COLUMNS c "
+            "JOIN information_schema.TABLES t USING (TABLE_SCHEMA, TABLE_NAME) "
+            "WHERE c.TABLE_SCHEMA = DATABASE() AND c.COLUMN_NAME = 'project' "
+            "AND t.TABLE_TYPE = 'BASE TABLE'"
+        )
+        present = {r[0].lower() for r in cursor.fetchall()}
+        return [t for t in self.PROJECT_TAG_TABLES if t in present]
+
+    def project_rename_impact(self, project_id: int) -> Optional[Dict]:
+        """What a rename of this entry would touch, without changing anything.
+
+        Returns {'tagged': {table: {'rows': n, 'non_canonical': m}},
+                 'linked': {table: n}, 'tagged_total': n}
+        or None when the project doesn't exist.
+        """
+        project = self.get_project(project_id)
+        if not project:
+            return None
+        display = project['display']
+        rx = self._project_tag_regex(project_id)
+        out = {'tagged': {}, 'linked': {}, 'tagged_total': 0}
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            for tbl in self._project_tag_tables(cursor):
+                cursor.execute(
+                    f"SELECT COUNT(*), SUM(TRIM(project) <> %s) FROM `{tbl}` "
+                    f"WHERE project REGEXP %s",
+                    (display, rx)
+                )
+                n, odd = cursor.fetchone()
+                if n:
+                    out['tagged'][tbl] = {'rows': int(n), 'non_canonical': int(odd or 0)}
+                    out['tagged_total'] += int(n)
+            for tbl in self._project_fk_tables(cursor):
+                cursor.execute(f"SELECT COUNT(*) FROM `{tbl}` WHERE project_id = %s", (project_id,))
+                n = cursor.fetchone()[0]
+                if n:
+                    out['linked'][tbl] = int(n)
+            cursor.close()
+        return out
+
+    def rename_project(self, project_id: int, new_id: int,
+                       new_stem: str) -> Tuple[bool, Optional[str], Optional[Dict]]:
+        """Give a registry entry a new number and/or name, and carry every row
+        that points at it along. All-or-nothing.
+
+        Returns (ok, error_code, report). error_code is one of 'not_found',
+        'duplicate_id', 'duplicate_stem', 'unchanged' or a DB message. report:
+        {'old': '<id> - STEM', 'new': '<id> - STEM',
+         'tagged': {table: rows}, 'linked': {table: rows}}
+        """
+        project = self.get_project(project_id)
+        if not project:
+            return False, 'not_found', None
+        new_stem = (new_stem or '').strip().upper()
+        new_display = f"{int(new_id)} - {new_stem}"
+        if int(new_id) == int(project_id) and new_stem == project['stem_name']:
+            return False, 'unchanged', None
+
+        report = {'old': project['display'], 'new': new_display,
+                  'tagged': {}, 'linked': {}}
+        rx = self._project_tag_regex(project_id)
+        renumber = int(new_id) != int(project_id)
+        with self.get_connection() as conn:
+            return self._rename_project_txn(conn, project_id, int(new_id), new_stem,
+                                            new_display, rx, renumber, report)
+
+    def _rename_project_txn(self, conn, project_id, new_id, new_stem, new_display,
+                            rx, renumber, report):
+        cursor = conn.cursor()
+        fk_off = False
+        try:
+            conn.start_transaction()
+            # Clashes are checked inside the transaction, with the row locked,
+            # so two people renaming at once can't both pass the check.
+            cursor.execute("SELECT id FROM projects WHERE id = %s FOR UPDATE", (project_id,))
+            if cursor.fetchone() is None:
+                conn.rollback()
+                return False, 'not_found', None
+            if renumber:
+                cursor.execute("SELECT stem_name FROM projects WHERE id = %s", (new_id,))
+                if cursor.fetchone() is not None:
+                    conn.rollback()
+                    return False, 'duplicate_id', None
+                # A tag already using the new number would be swept into this
+                # project by the "<id> -" prefix match: refuse rather than merge.
+                for tbl in self._project_tag_tables(cursor):
+                    cursor.execute(f"SELECT 1 FROM `{tbl}` WHERE project REGEXP %s LIMIT 1",
+                                   (self._project_tag_regex(new_id),))
+                    if cursor.fetchone() is not None:
+                        conn.rollback()
+                        return False, 'id_in_use', {'table': tbl}
+            cursor.execute(
+                "SELECT id FROM projects WHERE LOWER(stem_name) = LOWER(%s) AND id <> %s",
+                (new_stem, project_id)
+            )
+            if cursor.fetchone() is not None:
+                conn.rollback()
+                return False, 'duplicate_stem', None
+
+            if renumber:
+                # The ledgers' FKs have no ON UPDATE CASCADE. Checks are off for
+                # this session only, and every child row is moved in the same
+                # transaction as the parent, so nothing is ever left dangling.
+                cursor.execute("SET FOREIGN_KEY_CHECKS = 0")
+                fk_off = True
+                for tbl in self._project_fk_tables(cursor):
+                    cursor.execute(f"UPDATE `{tbl}` SET project_id = %s WHERE project_id = %s",
+                                   (new_id, project_id))
+                    if cursor.rowcount:
+                        report['linked'][tbl] = cursor.rowcount
+            cursor.execute("UPDATE projects SET id = %s, stem_name = %s WHERE id = %s",
+                           (new_id, new_stem, project_id))
+            if fk_off:
+                cursor.execute("SET FOREIGN_KEY_CHECKS = 1")
+                fk_off = False
+
+            for tbl in self._project_tag_tables(cursor):
+                cursor.execute(f"UPDATE `{tbl}` SET project = %s WHERE project REGEXP %s",
+                               (new_display, rx))
+                if cursor.rowcount:
+                    report['tagged'][tbl] = cursor.rowcount
+            conn.commit()
+            return True, None, report
+        except Exception as e:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            return False, str(e), None
+        finally:
+            if fk_off:
+                try:
+                    cursor.execute("SET FOREIGN_KEY_CHECKS = 1")
+                except Exception:
+                    pass
+            try:
+                cursor.close()
+            except Exception:
+                pass
+
     def attach_project_po(self, project_id: int, po_filename: str, po_path: str) -> Tuple[bool, Optional[str]]:
         """Set the PO file for a project, only if one isn't already attached."""
         try:

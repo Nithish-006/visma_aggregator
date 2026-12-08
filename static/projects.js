@@ -563,6 +563,7 @@
         // together, since either one moves totals the other displays.
         loadCashPayments(p.id);
         loadInsights(p.id);
+        resetIdentityForm(p);
         // Reflect current type in the toggle
         const wantVal = projectTypeOf(p);
         detailTypeRadios().forEach(r => { r.checked = (r.value === wantVal); });
@@ -2314,6 +2315,182 @@
             if (snap.gst) setLedTaxed(tr, snap.gst !== 'off');
             previewLedgerRow(tr);
             field.blur();
+        }
+    });
+
+    // ── Number & name ──────────────────────────────────
+    // Bank rows, bills, sales and the tracker point at a project by the text
+    // "<id> - NAME", so the server rewrites every one of them. The cost of a
+    // change is counted from this project's data and spelled out under the
+    // fields before Save is offered. A new *number* is the risky one: labour
+    // comes from the attendance app, which keeps its own "<id> - NAME" tags.
+    const identityForm = document.getElementById('detail-identity-form');
+    const identityId = document.getElementById('detail-identity-id');
+    const identityStem = document.getElementById('detail-identity-stem');
+    const identityStatus = document.getElementById('detail-identity-status');
+    const identityEffect = document.getElementById('detail-identity-effect');
+    const identityActions = document.getElementById('detail-identity-actions');
+    const identitySave = document.getElementById('detail-identity-save');
+    const TAG_TABLE_LABELS = {
+        axis_transactions: 'Axis bank', kvb_transactions: 'KVB bank', transactions: 'legacy bank',
+        bill_invoices: 'purchase bills', bill_project_allocations: 'bill splits',
+        sales_invoices: 'sales invoices', personal_transactions: 'expense tracker',
+    };
+    let identityPreview = null;   // last preview payload for the typed values
+    let identityTimer = null;
+    let identitySeq = 0;          // drops out-of-order preview responses
+
+    const identityCurrent = () => projects.find(x => x.id === activeProjectId);
+    const identityTyped = () => ({
+        id: identityId.value.trim(),
+        stem: identityStem.value.replace(/\s+/g, ' ').trim().toUpperCase(),
+    });
+    function identityDirty() {
+        const p = identityCurrent();
+        const t = identityTyped();
+        return !!p && (String(p.id) !== t.id || p.stem_name !== t.stem);
+    }
+
+    function resetIdentityForm(p) {
+        identityId.value = p.id;
+        identityStem.value = p.stem_name;
+        identityStatus.textContent = '';
+        identityStatus.classList.remove('error');
+        identityEffect.classList.add('hidden');
+        identityEffect.classList.remove('is-destructive');
+        identityActions.classList.add('hidden');
+        identityPreview = null;
+        clearTimeout(identityTimer);
+        identitySeq++;
+    }
+
+    function renderIdentityEffect(pv) {
+        const t = identityTyped();
+        const parts = Object.entries(pv.tagged || {})
+            .map(([tbl, v]) => plural(v.rows, `${TAG_TABLE_LABELS[tbl] || tbl} row`,
+                                       `${TAG_TABLE_LABELS[tbl] || tbl} rows`));
+        let html = parts.length
+            ? `<strong>${escapeHtml(pv.current)}</strong> becomes <strong>${escapeHtml(pv.new)}</strong>
+               on ${parts.join(', ')}.`
+            : `<strong>${escapeHtml(pv.current)}</strong> becomes <strong>${escapeHtml(pv.new)}</strong>.
+               No rows are tagged with it yet.`;
+        const odd = Object.values(pv.tagged || {}).reduce((s, v) => s + (v.non_canonical || 0), 0);
+        if (odd) html += ` ${plural(odd, 'row is', 'rows are')} tagged with an older spelling
+                          of this project and will be tidied to the new one too.`;
+        const labour = pv.labour_tags || [];
+        const destructive = !!pv.renumber && labour.length > 0;
+        if (destructive) {
+            html += ` <strong>Labour will stop showing here:</strong> the attendance app still
+                      books it as ${labour.map(v => `“${escapeHtml(v)}”`).join(', ')}. Change the
+                      number there too, to ${escapeHtml(t.id)}.`;
+        }
+        if (pv.conflict) html = escapeHtml(pv.conflict);
+        identityEffect.innerHTML = html;
+        identityEffect.classList.toggle('is-destructive', destructive || !!pv.conflict);
+        identityEffect.classList.remove('hidden');
+        identitySave.disabled = !!pv.conflict;
+    }
+
+    async function refreshIdentityPreview() {
+        const t = identityTyped();
+        const seq = ++identitySeq;
+        identityPreview = null;
+        if (!/^\d+$/.test(t.id) || Number(t.id) <= 0 || !t.stem) {
+            identityEffect.textContent = !t.stem ? 'The name cannot be empty.'
+                                                 : 'The number must be a positive whole number.';
+            identityEffect.classList.add('is-destructive');
+            identityEffect.classList.remove('hidden');
+            identitySave.disabled = true;
+            return;
+        }
+        identityEffect.textContent = 'Counting what this changes…';
+        identityEffect.classList.remove('is-destructive', 'hidden');
+        identitySave.disabled = true;
+        try {
+            const q = new URLSearchParams({ id: t.id, stem_name: t.stem });
+            const res = await fetch(`/api/projects/${activeProjectId}/rename-preview?${q}`,
+                                    { credentials: 'same-origin' });
+            const data = await res.json().catch(() => ({}));
+            if (seq !== identitySeq) return;
+            if (!res.ok) {
+                identityEffect.textContent = data.message || data.error || `Failed (HTTP ${res.status})`;
+                identityEffect.classList.add('is-destructive');
+                return;
+            }
+            identityPreview = data;
+            renderIdentityEffect(data);
+        } catch (err) {
+            if (seq !== identitySeq) return;
+            identityEffect.textContent = `Network error: ${err.message}`;
+            identityEffect.classList.add('is-destructive');
+        }
+    }
+
+    function onIdentityInput() {
+        identityStatus.textContent = '';
+        identityStatus.classList.remove('error');
+        clearTimeout(identityTimer);
+        if (!identityDirty()) {
+            identitySeq++;
+            identityEffect.classList.add('hidden');
+            identityActions.classList.add('hidden');
+            return;
+        }
+        identityActions.classList.remove('hidden');
+        identityTimer = setTimeout(refreshIdentityPreview, 350);
+    }
+    identityId.addEventListener('input', onIdentityInput);
+    identityStem.addEventListener('input', onIdentityInput);
+    document.getElementById('detail-identity-cancel').addEventListener('click', () => {
+        const p = identityCurrent();
+        if (p) resetIdentityForm(p);
+    });
+
+    identityForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (!activeProjectId || !identityDirty()) return;
+        // Save is only enabled once a preview for exactly these values is in.
+        const pv = identityPreview;
+        if (!pv || pv.conflict) return;
+        const t = identityTyped();
+        const labour = pv.labour_tags || [];
+        if (pv.renumber && labour.length
+            && !confirm(`Labour for this project is booked in the attendance app as `
+                        + `${labour.join(', ')}.\n\nAfter this change it won't show here until `
+                        + `the number is changed to ${t.id} there too. Continue?`)) {
+            return;
+        }
+        identitySave.disabled = true;
+        identityStatus.classList.remove('error');
+        identityStatus.textContent = 'Saving…';
+        try {
+            const res = await fetch(`/api/projects/${activeProjectId}`, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                credentials: 'same-origin',
+                body: JSON.stringify({ id: Number(t.id), stem_name: t.stem }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                identityStatus.textContent = 'Not saved';
+                identityStatus.classList.add('error');
+                identityEffect.textContent = data.message || data.error || `Failed (HTTP ${res.status})`;
+                identityEffect.classList.add('is-destructive');
+                identityEffect.classList.remove('hidden');
+                identitySave.disabled = false;
+                return;
+            }
+            const moved = Object.values((data.report || {}).tagged || {}).reduce((s, n) => s + n, 0);
+            await loadProjects();
+            // Reopen under the new number: every panel in the sheet is keyed on it.
+            openDetail(data.project.id);
+            setEditMode(true);
+            showToast(`Renamed to ${data.project.display}`
+                      + (moved ? ` — ${plural(moved, 'row', 'rows')} re-tagged.` : '.'));
+        } catch (err) {
+            identityStatus.textContent = `Network error: ${err.message}`;
+            identityStatus.classList.add('error');
+            identitySave.disabled = false;
         }
     });
 

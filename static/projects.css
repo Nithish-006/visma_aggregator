@@ -2225,3 +2225,14 @@ html, body {
         flex: 1 1 100%;
     }
 }
+
+/* ── Number & name (edit panel) ──────────────────────────
+   The effect line reuses the PO-replace effect box: neutral while nothing is
+   at stake, danger-tinted when a new number would detach labour. */
+#detail-identity-form .proj-po-replace-effect { margin: 0; }
+.proj-identity-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 0.5rem;
+}
+.proj-identity-actions.hidden { display: none; }
