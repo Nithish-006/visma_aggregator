@@ -3665,9 +3665,14 @@ class DatabaseManager:
         "  ON pa.project_id = p.id"
     )
 
-    # The three registry buckets. is_project is kept for backward compatibility
-    # and is true only for the canonical "project" type.
-    VALID_PROJECT_TYPES = ('project', 'design', 'other')
+    # The registry buckets. is_project is kept for backward compatibility and
+    # is true only for the canonical "project" type. 'disregard' is the single
+    # tag for payments that failed or were refunded (the payment and its return
+    # both carry it, so neither counts anywhere): it is a pickable tag, never a
+    # registry entry, so the registry page and summary cards leave it out.
+    VALID_PROJECT_TYPES = ('project', 'design', 'other', 'disregard')
+    # What a person may choose in the registry's type toggle.
+    USER_PROJECT_TYPES = ('project', 'design', 'other')
 
     @staticmethod
     def _decorate_project_row(r: Dict) -> Dict:

@@ -382,7 +382,9 @@
             const res = await fetch('/api/projects', { credentials: 'same-origin' });
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const data = await res.json();
-            projects = data.projects || [];
+            // Disregard is a tag for failed/refunded payments, not a registry
+            // entry: pickable on rows, never listed here.
+            projects = (data.projects || []).filter(p => p.project_type !== 'disregard');
             renderList();
         } catch (e) {
             console.error('Failed to load projects', e);

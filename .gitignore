@@ -27,6 +27,8 @@ wheels/
 # data. Keep them on disk: they are the only way to revert a run.
 scripts/vendor_backfill_*.csv
 scripts/vendor_unify_*.csv
+scripts/disregard_changes_*.csv
+scripts/disregard_pairs.json
 
 # Streamlit
 .streamlit/

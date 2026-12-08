@@ -402,6 +402,8 @@ def get_project_summary_project_cards():
 
     cards = []
     for p in registry:
+        if p.get('project_type') == 'disregard':
+            continue  # a tag for failed payments, not a project
         t = totals.get(p['id'], {'expense': 0.0, 'count': 0})
         income = float(p.get('received_total') or 0)
         third_party = float(p.get('third_party_total') or 0)

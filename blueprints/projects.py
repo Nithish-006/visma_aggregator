@@ -435,7 +435,8 @@ def api_update_project(project_id):
         return jsonify({'error': 'nothing_to_update',
                         'message': 'No supported fields provided'}), 400
 
-    if project_type not in db_manager.VALID_PROJECT_TYPES:
+    if (project_type not in db_manager.USER_PROJECT_TYPES
+            or project.get('project_type') == 'disregard'):
         return jsonify({'error': 'invalid_type',
                         'message': 'Type must be project, design or other.'}), 400
 
