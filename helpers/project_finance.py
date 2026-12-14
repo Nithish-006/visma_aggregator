@@ -126,14 +126,21 @@ def compute_ledger_amounts(quantity, rate, gst_rate=PO_LEDGER_GST_RATE):
     each rounded to paise.
 
     Both ledgers price identically; they differ only in what the sum *means*
-    (see compute_contract). For a variation, a reduction is just a negative
-    quantity, so every figure flips sign together and a reduction subtracts
-    exactly what the same addition would have added. Rounding basic before
+    (see compute_contract). A reduction — scope dropped, a discount, a
+    deduction — is a minus sign on *either* the quantity or the rate (the
+    client types it wherever it is natural: -2 MT, or 1 x -50,000 for a lump
+    discount). The line's size is |qty| x |rate| and it is a reduction if
+    either is negative, so a minus typed on both still reduces rather than
+    cancelling into an addition. Every figure flips sign together, and a
+    reduction subtracts exactly what the same addition would have added.
+    Rounding basic before
     taxing it keeps the three figures self-consistent — tax is charged on the
     amount actually shown, so basic + tax == total to the paisa rather than
     drifting by half a unit.
     """
-    basic = round(float(quantity or 0) * float(rate or 0), 2)
+    q, r = float(quantity or 0), float(rate or 0)
+    sign = -1.0 if (q < 0 or r < 0) else 1.0
+    basic = round(sign * abs(q) * abs(r), 2)
     tax = round(basic * float(gst_rate or 0) / 100.0, 2)
     return basic, tax, round(basic + tax, 2)
 

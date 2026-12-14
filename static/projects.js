@@ -1801,13 +1801,15 @@
     // lines that share this one implementation (see blueprints PO_LEDGERS):
     //
     //   variation  a change agreed after signing — extra tonnage, or scope
-    //              dropped. A delta added to the PO; a reduction is a negative
-    //              weight, so the figures run signed (formatDeltaINR).
+    //              dropped. A delta added to the PO, so the figures run
+    //              signed (formatDeltaINR).
     //   actual     the work as finally measured. An absolute restatement that
     //              replaces the PO and its variations outright, because a
     //              project that came in under its PO can't honestly be written
-    //              as one big negative variation. Plain figures — a measurement
-    //              has no sign to show.
+    //              as one big negative variation.
+    //
+    // In both, a minus on the weight or the rate (a discount, a deduction,
+    // scope dropped) makes the line a reduction — see ledgerBasic.
     //
     // Either way the extracted PO above is left exactly as the document reads,
     // which is what keeps "View PO document" honest. Amounts are computed
@@ -1818,26 +1820,25 @@
     let insightsRefreshTimer = null;
 
     // The two grids, differing only in wording, sign convention and endpoint.
-    // `fmt` is how a total is shown; `signed` is whether a reduction is allowed
-    // (matched by the server's allow_negative_qty).
+    // `fmt` is how a total is shown.
     const LEDGERS = {
         variation: {
-            kind: 'variation', slug: 'po-variations', signed: true,
+            kind: 'variation', slug: 'po-variations',
             label: 'Variations', addLabel: '+ Add variation',
             listKey: 'variations', totalsKey: 'variation_totals',
             changeCol: 'Change', weightCol: 'Weight',
             descPlaceholder: 'e.g. Additional structural steel',
             footTitle: 'Net change',
             emptyText: 'No changes to the contract yet.',
-            note: `Agreed changes to the contract. Enter a reduction as a negative weight —
-                   <strong>-2</strong> subtracts exactly what <strong>2</strong> would add.`,
+            note: `Agreed changes to the contract. Enter a reduction or discount as a negative
+                   weight or rate — <strong>-2</strong> subtracts exactly what <strong>2</strong> would add.`,
             addedMsg: 'Variation added.', updatedMsg: 'Variation updated.',
             removeConfirm: (l) => `Remove "${l}" from the contract?`,
             removedMsg: 'Variation removed.',
             fmt: (v) => formatDeltaINR(v),
         },
         actual: {
-            kind: 'actual', slug: 'po-actuals', signed: false,
+            kind: 'actual', slug: 'po-actuals',
             label: 'Actuals', addLabel: '+ Add actuals',
             listKey: 'actuals', totalsKey: 'actual_totals',
             changeCol: 'Item', weightCol: 'Weight',
@@ -1846,11 +1847,13 @@
             emptyText: 'No actuals recorded — the contract stands at the PO plus variations.',
             note: `The work as finally measured. These <strong>replace</strong> the PO value
                    above — use this when the project finished under its PO, where a big negative
-                   variation would read as a credit note rather than the real total.`,
+                   variation would read as a credit note rather than the real total. A discount
+                   or deduction is a line with a negative weight or rate.`,
             addedMsg: 'Actuals entry added.', updatedMsg: 'Actuals entry updated.',
             removeConfirm: (l) => `Remove "${l}" from the actuals?`,
             removedMsg: 'Actuals entry removed.',
-            fmt: (v) => formatINR(v),
+            // Signed: a discount line is negative and must read as one.
+            fmt: (v) => formatSignedINR(v),
         },
     };
 
@@ -2005,6 +2008,14 @@
         return out;
     }
 
+    // Same sign rule as compute_ledger_amounts: a minus on either the weight
+    // or the rate is a reduction, and a minus on both still is — so the two
+    // can't cancel into an addition.
+    function ledgerBasic(qty, rate) {
+        const sign = (qty < 0 || rate < 0) ? -1 : 1;
+        return Math.round(sign * Math.abs(qty) * Math.abs(rate) * 100) / 100;
+    }
+
     // Mirrors compute_ledger_amounts server-side so the figures move as you
     // type. Purely a preview — the row repaints from the server's answer on save.
     function previewLedgerRow(tr) {
@@ -2013,7 +2024,7 @@
         const qty = parseMoney(v.quantity);
         const rate = parseMoney(v.rate);
         const ok = Number.isFinite(qty) && Number.isFinite(rate);
-        const basic = ok ? Math.round(qty * rate * 100) / 100 : 0;
+        const basic = ok ? ledgerBasic(qty, rate) : 0;
         // ledGstRate reads this row's GST / N/A choice, and takes the taxed rate
         // from the server rather than the local constant, so PO_LEDGER_GST_RATE
         // stays the single place it's set — otherwise changing it there would
@@ -2129,19 +2140,6 @@
         const rate = parseMoney(v.rate);
         if (!Number.isFinite(qty) || !Number.isFinite(rate)) {
             ledRowError(tr, 'Weight and rate must be numbers.');
-            return;
-        }
-        if (rate < 0) {
-            ledRowError(tr, 'Rate must be zero or more' +
-                (cfg.signed ? ' — use a negative weight to reduce scope.' : '.'));
-            return;
-        }
-        // Actuals are a measurement: a negative weight is how a variations habit
-        // would (wrongly) reach for an under-run, which the smaller total
-        // already expresses. Caught here so the message lands before the round
-        // trip, though the server refuses it too.
-        if (!cfg.signed && qty < 0) {
-            ledRowError(tr, 'Weight must be zero or more — a project under its PO is just a smaller total.');
             return;
         }
         // Unchanged? Leave it be — no request, no repaint. Same guard as the

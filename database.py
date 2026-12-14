@@ -6,6 +6,7 @@ Supports multiple banks with separate tables
 Uses per-request connection pattern for thread safety.
 """
 
+import math
 import re
 import json
 import warnings
@@ -3173,13 +3174,14 @@ class DatabaseManager:
     # unit / rate, priced to basic / tax / total by compute_ledger_amounts):
     #
     #   variation  a change agreed after signing — extra tonnage, or scope
-    #              dropped. These are *deltas* and add to the PO. A reduction is
-    #              a negative quantity, so negatives are legal here.
+    #              dropped. These are *deltas* and add to the PO.
     #   actual     the work as finally measured on completion. This is an
     #              *absolute restatement* and replaces the PO outright, because
     #              a project that came in under its PO can't honestly be written
-    #              as a delta (see resolve_contract). A measurement can't be
-    #              negative, so negatives are rejected here.
+    #              as a delta (see resolve_contract).
+    #
+    # In both, a line with a negative weight or rate (a discount, a deduction,
+    # scope dropped) reduces the total — see compute_ledger_amounts.
     #
     # Either way project_pos is left exactly as extracted: it mirrors the PDF
     # still sitting behind "View PO document", and *why* the value moved stays
@@ -3187,9 +3189,9 @@ class DatabaseManager:
     # implementation parameterised by this spec rather than two that drift.
     PO_LEDGERS = {
         'variation': {'table': 'project_po_variations', 'date_col': 'variation_date',
-                      'fk': 'ppv', 'allow_negative_qty': True},
+                      'fk': 'ppv'},
         'actual':    {'table': 'project_po_actuals',    'date_col': 'actual_date',
-                      'fk': 'ppa', 'allow_negative_qty': False},
+                      'fk': 'ppa'},
     }
 
     @classmethod
@@ -4554,18 +4556,12 @@ class DatabaseManager:
         gst_rate, err = resolve_ledger_gst_rate(fields.get('gst_rate'))
         if err:
             return None, err
-        # A rate below zero would make a reduction read as an addition (two
-        # negatives). Direction is the quantity's job and only the quantity's.
-        if rate < 0:
-            return None, ('rate must be zero or more — use a negative quantity to reduce scope'
-                          if spec['allow_negative_qty'] else 'rate must be zero or more')
-        # Actuals are a measurement, not a change: negative tonnage would be
-        # nonsense, and it is also how someone reaching for the variations habit
-        # would try to express an under-run here. The under-run is already
-        # expressed — by the actuals totalling less than the PO.
-        if quantity < 0 and not spec['allow_negative_qty']:
-            return None, ('quantity must be zero or more — actuals are the work as measured, '
-                          'so a project coming in under its PO is simply a smaller total')
+        # Negatives are legal in both fields of both ledgers: a discount or a
+        # deduction is a line that reduces the total, typed as a minus on the
+        # weight or the rate. compute_ledger_amounts makes either sign (or both)
+        # a reduction, so two minuses can't cancel into an addition.
+        if not (math.isfinite(quantity) and math.isfinite(rate)):
+            return None, 'quantity and rate must be numbers'
         description = str(fields.get('description') or '').strip()
         if not description:
             return None, 'description is required'
