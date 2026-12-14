@@ -3181,7 +3181,9 @@ class DatabaseManager:
     #              as a delta (see resolve_contract).
     #
     # In both, a line with a negative weight or rate (a discount, a deduction,
-    # scope dropped) reduces the total — see compute_ledger_amounts.
+    # scope dropped) reduces the total — see compute_ledger_amounts. Actuals
+    # are the final contract value, so discounts there may bring the total
+    # down to zero but never below it (no_negative_total, _check_ledger_total).
     #
     # Either way project_pos is left exactly as extracted: it mirrors the PDF
     # still sitting behind "View PO document", and *why* the value moved stays
@@ -3191,7 +3193,7 @@ class DatabaseManager:
         'variation': {'table': 'project_po_variations', 'date_col': 'variation_date',
                       'fk': 'ppv'},
         'actual':    {'table': 'project_po_actuals',    'date_col': 'actual_date',
-                      'fk': 'ppa'},
+                      'fk': 'ppa', 'no_negative_total': True},
     }
 
     @classmethod
@@ -4579,12 +4581,38 @@ class DatabaseManager:
                 fields.get(spec['date_col']) or fields.get('entry_date')),
         }, None
 
+    def _check_ledger_total(self, project_id: int, kind: str, *,
+                            drop_id: Optional[int] = None,
+                            add_total: float = 0.0) -> Optional[str]:
+        """Refuse a change that would leave a no_negative_total ledger below zero.
+
+        The ledger's total after the change is the stored rows, less `drop_id`
+        (the row being replaced or deleted), plus `add_total` (its new value).
+        A change is refused only if it lands below zero *and* is lower than
+        where the ledger already stands, so a total that is somehow negative
+        already (written before this rule) can still be edited back upward.
+        """
+        if not self._ledger(kind).get('no_negative_total'):
+            return None
+        rows = self.list_po_ledger(project_id, kind)
+        before = round(sum(float(r.get('total_amount') or 0) for r in rows), 2)
+        after = round(sum(float(r.get('total_amount') or 0) for r in rows
+                          if r['id'] != drop_id) + float(add_total or 0), 2)
+        if after < 0 and after < before:
+            return (f'This would take the actuals total below zero (to {after:,.2f}). '
+                    'Discounts and deductions can reduce the final PO value to zero, '
+                    'not past it.')
+        return None
+
     def add_po_ledger_row(self, project_id: int, kind: str,
                           fields: dict) -> Tuple[Optional[Dict], Optional[str]]:
         """Record one ledger row. Returns (row, error)."""
         spec = self._ledger(kind)
         self.ensure_po_ledger_table(kind)
         values, err = self._coerce_ledger_row(kind, fields)
+        if err:
+            return None, err
+        err = self._check_ledger_total(project_id, kind, add_total=values['total_amount'])
         if err:
             return None, err
         try:
@@ -4634,6 +4662,10 @@ class DatabaseManager:
         values, err = self._coerce_ledger_row(kind, merged)
         if err:
             return None, err
+        err = self._check_ledger_total(project_id, kind, drop_id=row_id,
+                                       add_total=values['total_amount'])
+        if err:
+            return None, err
         try:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
@@ -4656,6 +4688,10 @@ class DatabaseManager:
                              row_id: int) -> Tuple[bool, Optional[str]]:
         spec = self._ledger(kind)
         self.ensure_po_ledger_table(kind)
+        # Removing a positive line can strand the discounts below zero too.
+        err = self._check_ledger_total(project_id, kind, drop_id=row_id)
+        if err:
+            return False, err
         try:
             with self.get_connection() as conn:
                 cursor = conn.cursor()

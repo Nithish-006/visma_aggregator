@@ -57,5 +57,43 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(out['final']['total'], 590000 - 23600)
 
 
+class ActualsFloorTests(unittest.TestCase):
+    """Actuals may be discounted to zero, never below; variations are unbounded."""
+
+    def setUp(self):
+        self.db = DatabaseManager.__new__(DatabaseManager)
+        self.rows = {'actual': [{'id': 1, 'total_amount': 1000.0},
+                                {'id': 2, 'total_amount': -400.0}],
+                     'variation': [{'id': 5, 'total_amount': 100.0}]}
+        self.db.list_po_ledger = lambda pid, kind: self.rows[kind]
+
+    def check(self, kind='actual', **kw):
+        return self.db._check_ledger_total(1, kind, **kw)
+
+    def test_discount_down_to_zero_allowed(self):
+        self.assertIsNone(self.check(add_total=-600.0))
+
+    def test_discount_below_zero_blocked(self):
+        self.assertTrue(self.check(add_total=-600.01))
+
+    def test_editing_line_below_zero_blocked(self):
+        self.assertTrue(self.check(drop_id=1, add_total=300.0))
+        self.assertIsNone(self.check(drop_id=1, add_total=400.0))
+
+    def test_deleting_positive_line_blocked(self):
+        self.assertTrue(self.check(drop_id=1))
+
+    def test_deleting_discount_allowed(self):
+        self.assertIsNone(self.check(drop_id=2))
+
+    def test_variations_not_floored(self):
+        self.assertIsNone(self.check('variation', add_total=-1_000_000.0))
+
+    def test_already_negative_can_improve(self):
+        self.rows['actual'] = [{'id': 1, 'total_amount': -500.0}]
+        self.assertIsNone(self.check(drop_id=1, add_total=-200.0))
+        self.assertTrue(self.check(drop_id=1, add_total=-600.0))
+
+
 if __name__ == '__main__':
     unittest.main()

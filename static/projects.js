@@ -1848,7 +1848,8 @@
             note: `The work as finally measured. These <strong>replace</strong> the PO value
                    above — use this when the project finished under its PO, where a big negative
                    variation would read as a credit note rather than the real total. A discount
-                   or deduction is a line with a negative weight or rate.`,
+                   or deduction is a line with a negative weight or rate; the total can go down to
+                   zero but not below it.`,
             addedMsg: 'Actuals entry added.', updatedMsg: 'Actuals entry updated.',
             removeConfirm: (l) => `Remove "${l}" from the actuals?`,
             removedMsg: 'Actuals entry removed.',
