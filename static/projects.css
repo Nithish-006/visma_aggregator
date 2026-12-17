@@ -2338,3 +2338,7 @@ html, body {
 }
 /* .proj-section-grid sets display:grid, which beats the UA [hidden] rule. */
 .proj-section-grid[hidden] { display: none; }
+
+/* -- Add another PO (edit panel) --------------------------------------- */
+#detail-po-add-form .proj-po-replace-file + .proj-po-replace-file { margin-top: 0.85rem; }
+.proj-po-admin[data-view="add"] .proj-po-doc-pick { display: none; }

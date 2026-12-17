@@ -41,6 +41,11 @@
 
     // Replace the PO document (a revision of it, or a different order)
     const replaceBtn = document.getElementById('detail-po-replace-btn');
+    const addPoBtn = document.getElementById('detail-po-add-btn');
+    const addPoForm = document.getElementById('detail-po-add-form');
+    const addPoInput = document.getElementById('detail-po-add-input');
+    const addPoLabel = document.getElementById('detail-po-add-label');
+    const addPoError = document.getElementById('detail-po-add-error');
     const replaceForm = document.getElementById('detail-po-replace-form');
     const replaceCancel = document.getElementById('detail-po-replace-cancel');
     const replaceInput = document.getElementById('detail-po-replace-input');
@@ -601,11 +606,13 @@
         detailUploadError.textContent = '';
         detailUploadForm.reset();
 
-        // A project holds any number of PO documents; the upload form is
-        // always there, adding the first or another one.
+        // A project holds any number of PO documents. The first is uploaded
+        // from the open sheet; every later one is added under Edit, beside
+        // replace / remove / edit values, so PO changes all live in one place.
         activePoDocId = null;
-        detailUploadBlock.classList.remove('hidden');
-        if (p.po_doc_count || p.has_po) {
+        const hasPo = !!(p.po_doc_count || p.has_po);
+        detailUploadBlock.classList.toggle('hidden', hasPo);
+        if (hasPo) {
             detailPoBlock.classList.remove('hidden');
             detailPoBlock.open = false; // reference detail — folded until asked for
             detailPoFilename.textContent = p.po_doc_count > 1
@@ -614,7 +621,6 @@
             poAdmin.classList.remove('hidden');
             exitPoEditForm();
             loadPoGist(p.id);
-            detailUploadLabel.textContent = 'Add another PO document';
         } else {
             detailPoBlock.classList.add('hidden');
             poAdmin.classList.add('hidden');
@@ -737,12 +743,16 @@
     }
 
     // Revert the inline PO-values form back to the read-only gist.
-    // The PO admin block has three faces and shows exactly one: the action
-    // buttons, the values editor, or the document swap. Routed through here so
+    // The PO admin block has four faces and shows exactly one: the action
+    // buttons, the values editor, the document swap, or adding another PO. Routed through here so
     // opening one can't leave another half-open underneath it.
     function setPoAdminView(view) {
         editForm.classList.toggle('hidden', view !== 'edit');
         replaceForm.classList.toggle('hidden', view !== 'replace');
+        addPoForm.classList.toggle('hidden', view !== 'add');
+        // The document picker chooses what reprocess / replace / remove / edit
+        // act on; adding acts on none of them, so it steps aside.
+        poAdmin.dataset.view = view;
         poActions.classList.toggle('hidden', view !== 'actions');
         // The gist is what the values editor edits, so it steps aside for that
         // one — but the swap form needs it on screen, because "is this the same
@@ -750,6 +760,8 @@
         gistEl.classList.toggle('hidden', view === 'edit');
         editError.classList.add('hidden');
         replaceError.classList.add('hidden');
+        addPoError.classList.add('hidden');
+        if (view !== 'add') addPoForm.reset();
         // Leaving the swap form drops the chosen file and returns the kind to
         // its safe default, so it can never reopen holding a stale answer.
         if (view !== 'replace') replaceForm.reset();
@@ -2869,6 +2881,23 @@
 
     replaceCancel.addEventListener('click', exitPoEditForm);
 
+    addPoBtn.addEventListener('click', () => {
+        setPoAdminView('add');
+        addPoForm.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        addPoInput.focus();
+    });
+    document.getElementById('detail-po-add-cancel').addEventListener('click', exitPoEditForm);
+    addPoForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (!addPoInput.files || !addPoInput.files[0]) {
+            addPoError.textContent = 'Please choose a file.';
+            addPoError.classList.remove('hidden');
+            return;
+        }
+        await uploadPoDocument(addPoInput.files[0], addPoLabel.value,
+            addPoForm.querySelector('button[type="submit"]'), 'Upload & add', addPoError, true);
+    });
+
     replaceForm.addEventListener('change', (e) => {
         if (e.target.name === 'po_replace_mode') renderPoReplaceEffect();
     });
@@ -3032,20 +3061,25 @@
 
     detailUploadForm.addEventListener('submit', async (e) => {
         e.preventDefault();
-        if (!activeProjectId) return;
-        detailUploadError.classList.add('hidden');
-        detailUploadError.textContent = '';
-
         if (!detailPoInput.files || !detailPoInput.files[0]) {
             detailUploadError.textContent = 'Please choose a file.';
             detailUploadError.classList.remove('hidden');
             return;
         }
-        const fd = new FormData();
-        fd.append('po_file', detailPoInput.files[0]);
-        if (detailPoLabel.value.trim()) fd.append('label', detailPoLabel.value.trim());
+        await uploadPoDocument(detailPoInput.files[0], detailPoLabel.value,
+            detailUploadForm.querySelector('button[type="submit"]'), 'Upload PO', detailUploadError, false);
+    });
 
-        const btn = detailUploadForm.querySelector('button[type="submit"]');
+    // Adds a PO document to the open project: the first one (from the sheet)
+    // or another one (from the edit panel, which then stays in edit mode).
+    async function uploadPoDocument(file, label, btn, btnText, errorEl, keepEditing) {
+        if (!activeProjectId) return;
+        errorEl.classList.add('hidden');
+        errorEl.textContent = '';
+        const fd = new FormData();
+        fd.append('po_file', file);
+        if ((label || '').trim()) fd.append('label', label.trim());
+
         btn.disabled = true;
         btn.textContent = 'Uploading…';
         try {
@@ -3056,10 +3090,8 @@
             });
             const data = await res.json().catch(() => ({}));
             if (!res.ok) {
-                detailUploadError.textContent = data.message || data.error || `Upload failed (HTTP ${res.status})`;
-                detailUploadError.classList.remove('hidden');
-                btn.disabled = false;
-                btn.textContent = 'Upload PO';
+                errorEl.textContent = data.message || data.error || `Upload failed (HTTP ${res.status})`;
+                errorEl.classList.remove('hidden');
                 return;
             }
             // Stay on the project: the new document joins the list, and the
@@ -3068,17 +3100,18 @@
             openDetail(activeProjectId);
             if (data.doc_id) activePoDocId = data.doc_id;
             detailPoBlock.open = true;
-            showToast(data.po && data.po.extraction_status === 'failed'
-                ? "PO added, but it couldn't be read — enter its values under Edit."
-                : 'PO added.', data.po && data.po.extraction_status === 'failed' ? 'error' : 'success');
+            if (keepEditing) setEditMode(true);
+            const failed = data.po && data.po.extraction_status === 'failed';
+            showToast(failed ? "PO added, but it couldn't be read — enter its values under Edit."
+                             : 'PO added.', failed ? 'error' : 'success');
         } catch (err) {
-            detailUploadError.textContent = `Network error: ${err.message}`;
-            detailUploadError.classList.remove('hidden');
+            errorEl.textContent = `Network error: ${err.message}`;
+            errorEl.classList.remove('hidden');
         } finally {
             btn.disabled = false;
-            btn.textContent = 'Upload PO';
+            btn.textContent = btnText;
         }
-    });
+    }
 
     // ── Boot ───────────────────────────────────────────
     loadProjects();

@@ -13,7 +13,7 @@
     <!-- project_glance.* is shared with the project summary page and must load
          first: it owns the --proj-* aliases projects.css builds on. -->
     <link rel="stylesheet" href="{{ url_for('static', filename='project_glance.css') }}?v=14">
-    <link rel="stylesheet" href="{{ url_for('static', filename='projects.css') }}?v=31">
+    <link rel="stylesheet" href="{{ url_for('static', filename='projects.css') }}?v=33">
     <link rel="stylesheet" href="{{ url_for('static', filename='hig.css') }}?v=15">
     <link rel="stylesheet" href="{{ url_for('static', filename='glass.css') }}?v=7">
     <link rel="stylesheet" href="{{ url_for('static', filename='module_nav.css') }}?v=2">
@@ -333,13 +333,33 @@
                                 <p id="detail-po-replace-error" class="proj-error hidden"></p>
                             </form>
 
+                            <!-- Add another PO: a further order on the same project. It joins
+                                 the list and the contract becomes the sum of all of them. -->
+                            <form id="detail-po-add-form" class="proj-po-replace hidden">
+                                <label class="proj-po-replace-file">
+                                    <span class="proj-field-label">Another PO document</span>
+                                    <input id="detail-po-add-input" name="po_file" class="proj-file-input" type="file" accept=".pdf,.png,.jpg,.jpeg,.xlsx,.xls,.docx,.doc" required>
+                                </label>
+                                <label class="proj-po-replace-file">
+                                    <span class="proj-field-label">Document name <span class="proj-optional">(optional)</span></span>
+                                    <input id="detail-po-add-label" name="label" type="text" maxlength="255" class="proj-input" placeholder="e.g. Lobby platform">
+                                </label>
+                                <p class="proj-note">The documents already on this project stay as they are. This one is read and added, so the contract becomes the total of all of them.</p>
+                                <div class="proj-modal-footer">
+                                    <button type="button" id="detail-po-add-cancel" class="proj-secondary-btn">Cancel</button>
+                                    <button type="submit" id="detail-po-add-submit" class="proj-primary-btn">Upload &amp; add</button>
+                                </div>
+                                <p id="detail-po-add-error" class="proj-error hidden"></p>
+                            </form>
+
                             <div id="detail-po-actions" class="proj-po-actions">
                                 <button type="button" id="detail-po-reprocess" class="proj-secondary-btn">Reprocess PO</button>
                                 <button type="button" id="detail-po-replace-btn" class="proj-secondary-btn">Replace document</button>
                                 <button type="button" id="detail-po-remove-btn" class="proj-secondary-btn proj-danger-btn">Remove document</button>
+                                <button type="button" id="detail-po-add-btn" class="proj-secondary-btn">Add another PO</button>
                                 <button type="button" id="detail-po-edit-btn" class="proj-primary-btn">Edit PO values</button>
                             </div>
-                            <p class="proj-note"><strong>Reprocess</strong> re-reads the file already on record, <strong>Replace document</strong> swaps in a revised or different PO and re-reads that, <strong>Remove document</strong> takes it off the project, and <strong>Edit PO values</strong> corrects the figures by hand. To add another order to this project, use <strong>Add another PO</strong> below.</p>
+                            <p class="proj-note"><strong>Reprocess</strong> re-reads the file already on record, <strong>Replace document</strong> swaps in a revised or different PO and re-reads that, <strong>Remove document</strong> takes it off the project, <strong>Add another PO</strong> puts a further order on this project, and <strong>Edit PO values</strong> corrects the figures by hand.</p>
                         </div>
                     </div>
 
@@ -467,7 +487,7 @@
     <div id="proj-toast" class="proj-toast hidden"></div>
 
     <script src="{{ url_for('static', filename='project_glance.js') }}?v=14"></script>
-    <script src="{{ url_for('static', filename='projects.js') }}?v=29"></script>
+    <script src="{{ url_for('static', filename='projects.js') }}?v=31"></script>
     {{ mnav.panel(request.path) }}
     <script src="{{ url_for('static', filename='module_nav.js') }}?v=1"></script>
 </body>
