@@ -441,10 +441,83 @@ async function loadSummary() {
     }
 }
 
+// ============================================================================
+// LOADING + PAGINATION
+// ============================================================================
+
+// The API returns one batch per call; keep asking until a short batch comes
+// back so EVERY bill is in memory. Search, the flagged filter and the review
+// queue all run client-side over storedBills, so they must see the full set,
+// not just the newest few hundred (that cap is what hid bills older than
+// ~March 2026).
+const FETCH_BATCH = 500;
+async function fetchAllStoredBills(endpoint, params) {
+    const bills = [];
+    for (let offset = 0; offset < 200000; offset += FETCH_BATCH) {
+        params.set('limit', String(FETCH_BATCH));
+        params.set('offset', String(offset));
+        const res = await fetch(endpoint + '?' + params.toString());
+        const data = await res.json();
+        if (!data.success) return data;
+        bills.push(...data.bills);
+        if (data.bills.length < FETCH_BATCH) break;
+    }
+    return { success: true, bills };
+}
+
+// The table shows PAGE_SIZE rows at a time. A new search, filter or sort goes
+// back to page 1; a reload after an edit (same view) stays on the same page.
+const PAGE_SIZE = 50;
+let currentPage = 1;
+let pageViewKey = null;
+
+function invoiceViewKey() {
+    const val = (id) => (document.getElementById(id)?.value || '').trim();
+    return [searchQuery, flaggedOnly, addedSort, currentAddedFilter,
+            selectedProjects.join('|'), val('filterDateFrom'), val('filterDateTo')].join('\u0001');
+}
+
+function currentPageSlice(bills) {
+    const key = invoiceViewKey();
+    if (key !== pageViewKey) { pageViewKey = key; currentPage = 1; }
+    const pages = Math.max(1, Math.ceil(bills.length / PAGE_SIZE));
+    currentPage = Math.min(Math.max(1, currentPage), pages);
+    const start = (currentPage - 1) * PAGE_SIZE;
+    return bills.slice(start, start + PAGE_SIZE);
+}
+
+function renderPager(total) {
+    const el = document.getElementById('invoicesPager');
+    if (!el) return;
+    const pages = Math.ceil(total / PAGE_SIZE);
+    if (pages <= 1) { el.style.display = 'none'; el.innerHTML = ''; return; }
+    const first = (currentPage - 1) * PAGE_SIZE + 1;
+    const last = Math.min(currentPage * PAGE_SIZE, total);
+    const atStart = currentPage === 1;
+    const atEnd = currentPage === pages;
+    el.style.display = 'flex';
+    el.innerHTML = `
+        <span class="pager-info">Showing ${first}&ndash;${last} of ${total}</span>
+        <div class="pager-controls">
+            <button class="btn btn-secondary btn-sm" onclick="goToInvoicePage(1)" ${atStart ? 'disabled' : ''} aria-label="First page">&laquo;</button>
+            <button class="btn btn-secondary btn-sm" onclick="goToInvoicePage(${currentPage - 1})" ${atStart ? 'disabled' : ''} aria-label="Previous page">&lsaquo; Prev</button>
+            <span class="pager-page">Page ${currentPage} of ${pages}</span>
+            <button class="btn btn-secondary btn-sm" onclick="goToInvoicePage(${currentPage + 1})" ${atEnd ? 'disabled' : ''} aria-label="Next page">Next &rsaquo;</button>
+            <button class="btn btn-secondary btn-sm" onclick="goToInvoicePage(${pages})" ${atEnd ? 'disabled' : ''} aria-label="Last page">&raquo;</button>
+        </div>`;
+}
+
+function goToInvoicePage(page) {
+    currentPage = page;
+    renderInvoicesTable();
+    const container = document.querySelector('#invoicesTab .table-container');
+    if (container) container.scrollTop = 0;
+    document.getElementById('invoicesTab')?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+}
+
 async function loadStoredBills() {
     try {
         const params = new URLSearchParams();
-        params.set('limit', '500');
         const { dateFrom, dateTo } = getDateFilters();
         if (dateFrom) params.set('date_from', dateFrom);
         if (dateTo) params.set('date_to', dateTo);
@@ -453,8 +526,7 @@ async function loadStoredBills() {
         if (addedTo) params.set('added_to', addedTo);
         if (selectedProjects.length > 0) params.set('projects', selectedProjects.join(','));
 
-        const response = await fetch('/api/bills/stored?' + params.toString());
-        const data = await response.json();
+        const data = await fetchAllStoredBills('/api/bills/stored', params);
 
         if (data.success) {
             storedBills = data.bills;
@@ -1109,9 +1181,11 @@ function renderInvoicesTable() {
     const mobileList = document.getElementById('mobileInvoiceList');
 
     updateFlaggedCount();
-    const bills = getVisibleBills();
+    const visible = getVisibleBills();
+    const bills = currentPageSlice(visible);
+    renderPager(visible.length);
 
-    if (bills.length === 0) {
+    if (visible.length === 0) {
         tableContainer.style.display = 'none';
         if (mobileList) mobileList.innerHTML = '';
         setEmptyStateText(emptyState);
@@ -1198,18 +1272,18 @@ function renderInvoicesTable() {
     }).join('');
 
     // Render mobile cards
-    renderMobileInvoiceCards();
+    renderMobileInvoiceCards(bills);
 }
 
 // ============================================================================
 // MOBILE INVOICE CARDS RENDERING
 // ============================================================================
 
-function renderMobileInvoiceCards() {
+function renderMobileInvoiceCards(bills) {
     const mobileList = document.getElementById('mobileInvoiceList');
     if (!mobileList) return;
 
-    mobileList.innerHTML = getVisibleBills().map(bill => {
+    mobileList.innerHTML = (bills || currentPageSlice(getVisibleBills())).map(bill => {
         const cgst = parseFloat(bill.total_cgst) || 0;
         const sgst = parseFloat(bill.total_sgst) || 0;
         const igst = parseFloat(bill.total_igst) || 0;
@@ -1372,6 +1446,7 @@ function formatRelativeTime(dateStr) {
 }
 
 function showEmptyState() {
+    renderPager(0);
     document.querySelector('#invoicesTab .table-container').style.display = 'none';
     document.getElementById('invoicesEmpty').style.display = 'flex';
 }

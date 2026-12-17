@@ -4306,3 +4306,38 @@ textarea.form-input {
         color: var(--text-secondary);
     }
 }
+
+/* ============================================================================
+   INVOICE TABLE PAGINATION
+   ============================================================================ */
+
+.invoices-pager {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    padding: 14px 4px 4px;
+}
+
+.invoices-pager .pager-info,
+.invoices-pager .pager-page {
+    font-size: 0.8125rem;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+}
+
+.invoices-pager .pager-controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.invoices-pager .pager-page {
+    padding: 0 8px;
+}
+
+@media (max-width: 600px) {
+    .invoices-pager { justify-content: center; }
+    .invoices-pager .pager-info { width: 100%; text-align: center; }
+}
