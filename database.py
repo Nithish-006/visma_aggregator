@@ -3120,14 +3120,29 @@ class DatabaseManager:
             print(f"[!] Error ensuring projects table: {e}")
             return False
 
+    # A project holds any number of PO documents: one row per document, each
+    # with its own file and its own extracted gist. The contract baseline is
+    # their sum (another order on the same job adds to it), and a document is
+    # replaced, re-read, corrected or removed on its own. projects.po_filename /
+    # po_path survive as a mirror of the first document that has a file, for
+    # the older readers (has_po, export) — _sync_po_mirror keeps it so.
+    _po_docs_schema_ok = False
+
     def ensure_project_pos_table(self):
-        """Create the project_pos table (PO gist, 1:1 with projects)."""
+        """Create project_pos (PO documents, N:1 with projects), migrating the
+        old one-gist-per-project shape in place if it is still there."""
+        if DatabaseManager._po_docs_schema_ok:
+            return True
         try:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute("""
                     CREATE TABLE IF NOT EXISTS project_pos (
-                        project_id        INT PRIMARY KEY,
+                        id                INT AUTO_INCREMENT PRIMARY KEY,
+                        project_id        INT NOT NULL,
+                        label             VARCHAR(255) DEFAULT NULL,
+                        po_filename       VARCHAR(255) DEFAULT NULL,
+                        po_path           VARCHAR(500) DEFAULT NULL,
                         po_number         VARCHAR(100) DEFAULT NULL,
                         po_date           DATE DEFAULT NULL,
                         client_name       VARCHAR(255) DEFAULT NULL,
@@ -3146,23 +3161,71 @@ class DatabaseManager:
                         raw_json          LONGTEXT DEFAULT NULL,
                         created_at        TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                         updated_at        TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                        KEY idx_project_pos_project (project_id),
                         CONSTRAINT fk_projectpo_project FOREIGN KEY (project_id)
                             REFERENCES projects(id) ON DELETE CASCADE
                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
                 """)
-                # Additive migration: add line_items to tables created before it
-                # existed (e.g. the local table from the backfill).
-                cursor.execute(
-                    "SELECT COUNT(*) FROM information_schema.COLUMNS "
-                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'project_pos' "
-                    "AND COLUMN_NAME = 'line_items'"
-                )
-                if cursor.fetchone()[0] == 0:
+
+                def has_col(col):
                     cursor.execute(
-                        "ALTER TABLE project_pos "
-                        "ADD COLUMN line_items LONGTEXT DEFAULT NULL AFTER line_item_count"
-                    )
+                        "SELECT COUNT(*) FROM information_schema.COLUMNS "
+                        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'project_pos' "
+                        "AND COLUMN_NAME = %s", (col,))
+                    return cursor.fetchone()[0] > 0
+
+                # Additive migration: line_items predates nothing but the backfill.
+                if not has_col('line_items'):
+                    cursor.execute("ALTER TABLE project_pos "
+                                   "ADD COLUMN line_items LONGTEXT DEFAULT NULL AFTER line_item_count")
+
+                # One gist per project -> one row per document. Every gunicorn
+                # worker runs this at boot, so it is serialised on a named lock
+                # and re-checked once the lock is held.
+                if not has_col('id'):
+                    cursor.execute("SELECT GET_LOCK('visma_project_pos_docs', 60)")
+                    cursor.fetchone()
+                    try:
+                        if not has_col('id'):
+                            print("[*] Migrating project_pos to one row per PO document")
+                            if not has_col('po_filename'):
+                                cursor.execute(
+                                    "ALTER TABLE project_pos "
+                                    "ADD COLUMN label VARCHAR(255) DEFAULT NULL AFTER project_id, "
+                                    "ADD COLUMN po_filename VARCHAR(255) DEFAULT NULL AFTER label, "
+                                    "ADD COLUMN po_path VARCHAR(500) DEFAULT NULL AFTER po_filename")
+                            # The file lived on the project row; it moves onto its gist.
+                            cursor.execute(
+                                "UPDATE project_pos pp JOIN projects p ON p.id = pp.project_id "
+                                "SET pp.po_filename = p.po_filename, pp.po_path = p.po_path "
+                                "WHERE pp.po_path IS NULL")
+                            # A file that never got a gist still has to be a document.
+                            cursor.execute(
+                                "INSERT INTO project_pos (project_id, po_filename, po_path, "
+                                "  source_filename, extraction_status, extraction_error) "
+                                "SELECT p.id, p.po_filename, p.po_path, p.po_filename, "
+                                "       'failed', 'Not processed yet' "
+                                "FROM projects p LEFT JOIN project_pos pp ON pp.project_id = p.id "
+                                "WHERE p.po_path IS NOT NULL AND pp.project_id IS NULL")
+                            # The FK needs an index of its own before the PK can go.
+                            cursor.execute(
+                                "SELECT COUNT(*) FROM information_schema.STATISTICS "
+                                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'project_pos' "
+                                "AND INDEX_NAME = 'idx_project_pos_project'")
+                            if cursor.fetchone()[0] == 0:
+                                cursor.execute("ALTER TABLE project_pos "
+                                               "ADD KEY idx_project_pos_project (project_id)")
+                            cursor.execute("ALTER TABLE project_pos DROP PRIMARY KEY, "
+                                           "ADD COLUMN id INT NOT NULL AUTO_INCREMENT PRIMARY KEY FIRST")
+                            conn.commit()
+                    finally:
+                        cursor.execute("SELECT RELEASE_LOCK('visma_project_pos_docs')")
+                        cursor.fetchone()
+                elif not has_col('label'):
+                    cursor.execute("ALTER TABLE project_pos "
+                                   "ADD COLUMN label VARCHAR(255) DEFAULT NULL AFTER project_id")
                 cursor.close()
+                DatabaseManager._po_docs_schema_ok = True
                 return True
         except Exception as e:
             print(f"[!] Error ensuring project_pos table: {e}")
@@ -3644,6 +3707,7 @@ class DatabaseManager:
         "       pp.po_number AS po_number, pp.total_value AS po_base_total_value, "
         "       pp.taxable_value AS po_base_taxable_value, pp.total_tax AS po_base_total_tax, "
         "       pp.extraction_status AS po_extraction_status, "
+        "       COALESCE(pp.doc_count, 0) AS po_doc_count, "
         "       COALESCE(pv.var_taxable, 0) AS po_var_taxable, "
         "       COALESCE(pv.var_tax, 0) AS po_var_tax, "
         "       COALESCE(pv.var_total, 0) AS po_var_total, "
@@ -3652,7 +3716,20 @@ class DatabaseManager:
         "       COALESCE(pa.act_tax, 0) AS po_act_tax, "
         "       COALESCE(pa.act_total, 0) AS po_act_total, "
         "       COALESCE(pa.act_count, 0) AS po_act_count "
-        "FROM projects p LEFT JOIN project_pos pp ON pp.project_id = p.id "
+        "FROM projects p "
+        # Every PO document on the project adds to the baseline. A failed read
+        # on any one of them is what the registry chip has to flag.
+        "LEFT JOIN (SELECT project_id, "
+        "                  SUM(total_value)   AS total_value, "
+        "                  SUM(taxable_value) AS taxable_value, "
+        "                  SUM(total_tax)     AS total_tax, "
+        "                  GROUP_CONCAT(NULLIF(TRIM(po_number), '') ORDER BY id SEPARATOR ', ') AS po_number, "
+        "                  CASE WHEN SUM(extraction_status = 'failed') > 0 THEN 'failed' "
+        "                       WHEN SUM(extraction_status = 'manual') > 0 THEN 'manual' "
+        "                       ELSE 'success' END AS extraction_status, "
+        "                  COUNT(*)           AS doc_count "
+        "           FROM project_pos GROUP BY project_id) pp "
+        "  ON pp.project_id = p.id "
         "LEFT JOIN (SELECT project_id, "
         "                  SUM(basic_amount) AS var_taxable, "
         "                  SUM(tax_amount)   AS var_tax, "
@@ -3699,6 +3776,7 @@ class DatabaseManager:
                     'po_act_taxable', 'po_act_tax', 'po_act_total'):
             if r.get(key) is not None:
                 r[key] = float(r[key])
+        r['po_doc_count'] = int(r.get('po_doc_count') or 0)
         r['po_var_count'] = int(r.get('po_var_count') or 0)
         r['po_act_count'] = int(r.get('po_act_count') or 0)
         # Fold both ledgers into the headline PO figures. None means "no value
@@ -4192,59 +4270,117 @@ class DatabaseManager:
             except Exception:
                 pass
 
-    def attach_project_po(self, project_id: int, po_filename: str, po_path: str) -> Tuple[bool, Optional[str]]:
-        """Set the PO file for a project, only if one isn't already attached."""
+    # ── PO documents ─────────────────────────────────────────────────────────
+    # Each row of project_pos is one PO document: its file plus the gist read
+    # off it. See ensure_project_pos_table.
+
+    @staticmethod
+    def _sync_po_mirror(cursor, project_id: int):
+        """Point projects.po_filename/po_path at the first document with a file
+        (or clear them), so has_po and the older readers stay truthful."""
+        cursor.execute(
+            "SELECT po_filename, po_path FROM project_pos "
+            "WHERE project_id = %s AND po_path IS NOT NULL ORDER BY id LIMIT 1",
+            (project_id,))
+        row = cursor.fetchone()
+        if isinstance(row, dict):
+            row = (row['po_filename'], row['po_path'])
+        cursor.execute("UPDATE projects SET po_filename = %s, po_path = %s WHERE id = %s",
+                       (row[0] if row else None, row[1] if row else None, project_id))
+
+    def add_project_po_doc(self, project_id: int, po_filename: Optional[str],
+                           po_path: Optional[str],
+                           label: Optional[str] = None) -> Tuple[Optional[int], Optional[str]]:
+        """Add a PO document to a project. Returns (doc_id, None) or (None, error).
+
+        Its gist starts as 'failed / Not processed yet' and is filled in by the
+        extraction that follows the upload."""
+        self.ensure_project_pos_table()
         try:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
+                cursor.execute("SELECT id FROM projects WHERE id = %s FOR UPDATE", (project_id,))
+                if cursor.fetchone() is None:
+                    conn.rollback()
+                    cursor.close()
+                    return None, 'missing_project'
                 cursor.execute(
-                    "UPDATE projects SET po_filename = %s, po_path = %s "
-                    "WHERE id = %s AND po_filename IS NULL",
-                    (po_filename, po_path, project_id)
-                )
-                affected = cursor.rowcount
+                    "INSERT INTO project_pos (project_id, label, po_filename, po_path, "
+                    "  source_filename, extraction_status, extraction_error) "
+                    "VALUES (%s, %s, %s, %s, %s, 'failed', 'Not processed yet')",
+                    (project_id, (label or '').strip() or None, po_filename, po_path, po_filename))
+                doc_id = cursor.lastrowid
+                self._sync_po_mirror(cursor, project_id)
                 conn.commit()
                 cursor.close()
-                if affected == 0:
-                    return False, 'po_already_attached_or_missing_project'
-                return True, None
+                return doc_id, None
         except Exception as e:
-            return False, str(e)
+            return None, str(e)
 
-    def replace_project_po_file(self, project_id: int, po_filename: str,
-                                po_path: str) -> Tuple[Optional[str], Optional[str]]:
-        """Point a project at a newly uploaded PO document, returning the old path.
+    def replace_project_po_doc_file(self, project_id: int, doc_id: int, po_filename: str,
+                                    po_path: str) -> Tuple[Optional[str], Optional[str]]:
+        """Swap the file behind one PO document, returning the old path.
 
-        The mirror image of attach_project_po: that one refuses to touch a
-        project that already has a file, this one requires one to be there. A PO
-        does get superseded — a revised document from the client, or a fresh
-        order replacing it — and the file used to be a one-shot write, so the
-        only way to follow a superseded PO was to retype its figures underneath
-        a document that no longer matched them.
-
-        Returns (previous_po_path, None) on success. The caller keeps that old
-        file on disk (upload names are timestamped, so nothing is overwritten)
-        rather than deleting a document that bills may already cite.
+        A PO does get superseded — a revised document from the client, or a
+        fresh order replacing it. The caller keeps the old file on disk (upload
+        names are timestamped, so nothing is overwritten) rather than deleting
+        a document that bills may already cite.
         """
+        self.ensure_project_pos_table()
         try:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
-                cursor.execute(
-                    "SELECT po_path FROM projects WHERE id = %s", (project_id,))
+                cursor.execute("SELECT po_path FROM project_pos WHERE id = %s AND project_id = %s",
+                               (doc_id, project_id))
                 row = cursor.fetchone()
                 if not row:
                     cursor.close()
-                    return None, 'missing_project'
+                    return None, 'missing_document'
                 old_path = row[0]
-                cursor.execute(
-                    "UPDATE projects SET po_filename = %s, po_path = %s WHERE id = %s",
-                    (po_filename, po_path, project_id)
-                )
+                cursor.execute("UPDATE project_pos SET po_filename = %s, po_path = %s "
+                               "WHERE id = %s", (po_filename, po_path, doc_id))
+                self._sync_po_mirror(cursor, project_id)
                 conn.commit()
                 cursor.close()
                 return old_path, None
         except Exception as e:
             return None, str(e)
+
+    def delete_project_po_doc(self, project_id: int, doc_id: int) -> Tuple[bool, Optional[str]]:
+        """Remove one PO document (its gist goes; the file stays on disk)."""
+        self.ensure_project_pos_table()
+        try:
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM project_pos WHERE id = %s AND project_id = %s",
+                               (doc_id, project_id))
+                if cursor.rowcount == 0:
+                    conn.rollback()
+                    cursor.close()
+                    return False, 'not_found'
+                self._sync_po_mirror(cursor, project_id)
+                conn.commit()
+                cursor.close()
+                return True, None
+        except Exception as e:
+            return False, str(e)
+
+    def resolve_po_doc_id(self, project_id: int, doc_id=None) -> Tuple[Optional[int], Optional[str]]:
+        """The document a per-document action means: the one named, or the only
+        one there is. Returns (doc_id, None) or (None, 'no_document' |
+        'doc_id_required' | 'not_found')."""
+        docs = [d['id'] for d in self.list_project_po_docs(project_id)]
+        if doc_id not in (None, ''):
+            try:
+                doc_id = int(doc_id)
+            except (TypeError, ValueError):
+                return None, 'not_found'
+            return (doc_id, None) if doc_id in docs else (None, 'not_found')
+        if not docs:
+            return None, 'no_document'
+        if len(docs) > 1:
+            return None, 'doc_id_required'
+        return docs[0], None
 
     # ── Project PO gist (project_pos) ────────────────────────
 
@@ -4261,63 +4397,46 @@ class DatabaseManager:
                 continue
         return None
 
-    def upsert_project_po(self, project_id: int, data: dict, *,
+    def upsert_project_po(self, project_id: int, data: dict, *, doc_id: int,
                           model: Optional[str] = None,
                           status: str = 'success',
                           error: Optional[str] = None,
                           raw_json: Optional[str] = None,
                           source_filename: Optional[str] = None,
                           force: bool = False) -> Tuple[bool, Optional[str]]:
-        """Insert or update the PO gist for a project.
+        """Write the extracted gist onto one PO document.
 
-        A row previously edited by hand (extraction_status='manual') is left
-        untouched unless force=True, so a reprocess can't silently clobber a
-        manual correction.
+        A document previously edited by hand (extraction_status='manual') is
+        left untouched unless force=True, so a reprocess can't silently clobber
+        a manual correction.
         """
         self.ensure_project_pos_table()
         data = data or {}
         try:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
-
-                if not force:
-                    cursor.execute(
-                        "SELECT extraction_status FROM project_pos WHERE project_id = %s",
-                        (project_id,)
-                    )
-                    existing = cursor.fetchone()
-                    if existing and existing[0] == 'manual':
-                        cursor.close()
-                        return False, 'manual_locked'
+                cursor.execute(
+                    "SELECT extraction_status FROM project_pos WHERE id = %s AND project_id = %s",
+                    (doc_id, project_id))
+                existing = cursor.fetchone()
+                if not existing:
+                    cursor.close()
+                    return False, 'missing_document'
+                if not force and existing[0] == 'manual':
+                    cursor.close()
+                    return False, 'manual_locked'
 
                 cursor.execute(
                     """
-                    INSERT INTO project_pos
-                        (project_id, po_number, po_date, client_name, currency,
-                         taxable_value, total_tax, total_value, amount_in_words,
-                         line_item_count, line_items, payment_terms, source_filename,
-                         extracted_model, extraction_status, extraction_error, raw_json)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    ON DUPLICATE KEY UPDATE
-                        po_number = VALUES(po_number),
-                        po_date = VALUES(po_date),
-                        client_name = VALUES(client_name),
-                        currency = VALUES(currency),
-                        taxable_value = VALUES(taxable_value),
-                        total_tax = VALUES(total_tax),
-                        total_value = VALUES(total_value),
-                        amount_in_words = VALUES(amount_in_words),
-                        line_item_count = VALUES(line_item_count),
-                        line_items = VALUES(line_items),
-                        payment_terms = VALUES(payment_terms),
-                        source_filename = VALUES(source_filename),
-                        extracted_model = VALUES(extracted_model),
-                        extraction_status = VALUES(extraction_status),
-                        extraction_error = VALUES(extraction_error),
-                        raw_json = VALUES(raw_json)
+                    UPDATE project_pos SET
+                        po_number = %s, po_date = %s, client_name = %s, currency = %s,
+                        taxable_value = %s, total_tax = %s, total_value = %s,
+                        amount_in_words = %s, line_item_count = %s, line_items = %s,
+                        payment_terms = %s, source_filename = %s, extracted_model = %s,
+                        extraction_status = %s, extraction_error = %s, raw_json = %s
+                    WHERE id = %s
                     """,
                     (
-                        project_id,
                         data.get('po_number') or None,
                         self._parse_po_date(data.get('po_date')),
                         data.get('client_name') or None,
@@ -4335,6 +4454,7 @@ class DatabaseManager:
                         status,
                         error,
                         raw_json,
+                        doc_id,
                     )
                 )
                 conn.commit()
@@ -4343,43 +4463,94 @@ class DatabaseManager:
         except Exception as e:
             return False, str(e)
 
-    def get_project_po(self, project_id: int) -> Optional[Dict]:
-        """Return the full PO gist row for a project (or None)."""
+    _PO_DOC_COLUMNS = (
+        "id, project_id, label, po_filename, po_path, po_number, po_date, client_name, "
+        "currency, taxable_value, total_tax, total_value, amount_in_words, "
+        "line_item_count, line_items, payment_terms, source_filename, "
+        "extracted_model, extraction_status, extraction_error, created_at, updated_at")
+
+    @staticmethod
+    def _decorate_po_doc(row: Dict) -> Dict:
+        for k in ('taxable_value', 'total_tax', 'total_value'):
+            if row.get(k) is not None:
+                row[k] = float(row[k])
+        for k in ('po_date', 'created_at', 'updated_at'):
+            if row.get(k) is not None and hasattr(row[k], 'isoformat'):
+                row[k] = row[k].isoformat()
+        # line_items is stored as a JSON string -> hand back a list.
+        try:
+            row['line_items'] = json.loads(row['line_items']) if row.get('line_items') else []
+        except (ValueError, TypeError):
+            row['line_items'] = []
+        row['has_file'] = bool(row.get('po_path'))
+        return row
+
+    def list_project_po_docs(self, project_id: int) -> List[Dict]:
+        """Every PO document on a project, oldest first."""
         self.ensure_project_pos_table()
         try:
             with self.get_connection() as conn:
                 cursor = conn.cursor(dictionary=True)
-                cursor.execute(
-                    "SELECT project_id, po_number, po_date, client_name, currency, "
-                    "       taxable_value, total_tax, total_value, amount_in_words, "
-                    "       line_item_count, line_items, payment_terms, source_filename, "
-                    "       extracted_model, extraction_status, extraction_error, "
-                    "       created_at, updated_at "
-                    "FROM project_pos WHERE project_id = %s",
-                    (project_id,)
-                )
-                row = cursor.fetchone()
+                cursor.execute(f"SELECT {self._PO_DOC_COLUMNS} FROM project_pos "
+                               "WHERE project_id = %s ORDER BY id", (project_id,))
+                rows = cursor.fetchall()
                 cursor.close()
-                if not row:
-                    return None
-                for k in ('taxable_value', 'total_tax', 'total_value'):
-                    if row.get(k) is not None:
-                        row[k] = float(row[k])
-                for k in ('po_date', 'created_at', 'updated_at'):
-                    if row.get(k) is not None and hasattr(row[k], 'isoformat'):
-                        row[k] = row[k].isoformat()
-                # line_items is stored as a JSON string -> hand back a list.
-                if row.get('line_items'):
-                    try:
-                        row['line_items'] = json.loads(row['line_items'])
-                    except (ValueError, TypeError):
-                        row['line_items'] = []
-                else:
-                    row['line_items'] = []
-                return row
+                return [self._decorate_po_doc(r) for r in rows]
         except Exception as e:
-            print(f"[!] Error fetching project PO {project_id}: {e}")
+            print(f"[!] Error listing PO documents for {project_id}: {e}")
+            return []
+
+    def get_project_po(self, project_id: int) -> Optional[Dict]:
+        """The project's PO baseline: all its documents rolled into one gist.
+
+        With one document this is exactly that document's gist. With several,
+        the figures are summed, the line items run on in document order, and
+        the identifying fields join; `documents` carries each one as read, for
+        the places that show them separately. None when there are none.
+        """
+        docs = self.list_project_po_docs(project_id)
+        if not docs:
             return None
+        if len(docs) == 1:
+            out = dict(docs[0])
+            out['documents'] = docs
+            return out
+
+        def joined(key):
+            seen = []
+            for d in docs:
+                v = (str(d.get(key) or '')).strip()
+                if v and v not in seen:
+                    seen.append(v)
+            return ', '.join(seen) or None
+
+        statuses = {d.get('extraction_status') for d in docs}
+        failed = [d for d in docs if d.get('extraction_status') == 'failed']
+        items = []
+        for d in docs:
+            items.extend(d['line_items'])
+        dates = sorted(d['po_date'] for d in docs if d.get('po_date'))
+        return {
+            'project_id': project_id,
+            'po_number': joined('po_number'),
+            'po_date': dates[0] if dates else None,
+            'client_name': joined('client_name'),
+            'currency': joined('currency') or 'INR',
+            'taxable_value': round(sum(d.get('taxable_value') or 0 for d in docs), 2),
+            'total_tax': round(sum(d.get('total_tax') or 0 for d in docs), 2),
+            'total_value': round(sum(d.get('total_value') or 0 for d in docs), 2),
+            'amount_in_words': None,
+            'line_item_count': sum(int(d.get('line_item_count') or 0) for d in docs),
+            'line_items': items,
+            'payment_terms': joined('payment_terms'),
+            'source_filename': joined('po_filename'),
+            'extracted_model': joined('extracted_model'),
+            'extraction_status': ('failed' if failed else
+                                  'manual' if 'manual' in statuses else 'success'),
+            'extraction_error': (f"{len(failed)} of {len(docs)} documents could not be read"
+                                 if failed else None),
+            'documents': docs,
+        }
 
     # Every figure po_processor can pull off a line of the ORDER table, so the
     # editor can hand back a corrected copy of exactly what was extracted.
@@ -4426,9 +4597,13 @@ class DatabaseManager:
             items.append(item)
         return items
 
-    def update_project_po_fields(self, project_id: int, fields: dict) -> Tuple[bool, Optional[str]]:
-        """Apply user-corrected gist fields; flips extraction_status to 'manual'.
+    def update_project_po_fields(self, project_id: int, fields: dict,
+                                 doc_id: Optional[int] = None) -> Tuple[bool, Optional[str]]:
+        """Apply user-corrected gist fields to one PO document; flips its
+        extraction_status to 'manual'.
 
+        doc_id may be left out when the project has one document (or none: a
+        contract typed in with no document behind it becomes a file-less one).
         Only a whitelist of gist columns is writable.
         """
         self.ensure_project_pos_table()
@@ -4438,6 +4613,7 @@ class DatabaseManager:
         if 'line_items' in fields:
             fields.pop('line_item_count', None)
         allowed = {
+            'label': lambda v: (str(v).strip()[:255] or None),
             'po_number': lambda v: (str(v).strip() or None),
             'po_date': self._parse_po_date,
             'client_name': lambda v: (str(v).strip() or None),
@@ -4472,21 +4648,30 @@ class DatabaseManager:
 
         if not sets:
             return False, 'no_editable_fields'
-        sets.append("extraction_status = 'manual'")
+        # Naming a document isn't correcting what was read off it.
+        if any(k in fields for k in allowed if k != 'label') or 'line_items' in fields:
+            sets.append("extraction_status = 'manual'")
 
+        if doc_id is None:
+            doc_id, err = self.resolve_po_doc_id(project_id)
+            if err == 'no_document':
+                doc_id, err = self.add_project_po_doc(project_id, None, None)
+            if err:
+                return False, err
         try:
             with self.get_connection() as conn:
                 cursor = conn.cursor()
-                # Ensure a row exists (e.g. extraction never produced one).
                 cursor.execute(
-                    "INSERT IGNORE INTO project_pos (project_id, extraction_status) "
-                    "VALUES (%s, 'manual')",
-                    (project_id,)
+                    f"UPDATE project_pos SET {', '.join(sets)} WHERE id = %s AND project_id = %s",
+                    tuple(params) + (int(doc_id), project_id)
                 )
-                cursor.execute(
-                    f"UPDATE project_pos SET {', '.join(sets)} WHERE project_id = %s",
-                    tuple(params) + (project_id,)
-                )
+                if cursor.rowcount == 0:
+                    cursor.execute("SELECT 1 FROM project_pos WHERE id = %s AND project_id = %s",
+                                   (int(doc_id), project_id))
+                    if cursor.fetchone() is None:
+                        conn.rollback()
+                        cursor.close()
+                        return False, 'not_found'
                 conn.commit()
                 cursor.close()
                 return True, None

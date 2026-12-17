@@ -15,7 +15,12 @@
     const detailModal = document.getElementById('project-detail-modal');
     const detailTitle = document.getElementById('detail-title');
     const detailPoFilename = document.getElementById('detail-po-filename');
-    const detailPoLink = document.getElementById('detail-po-link');
+    const detailPoDocs = document.getElementById('detail-po-docs');
+    const detailPoLabel = document.getElementById('detail-po-label');
+    const poDocPick = document.getElementById('detail-po-doc-pick');
+    const poDocSelect = document.getElementById('detail-po-doc-select');
+    const poRemoveBtn = document.getElementById('detail-po-remove-btn');
+    const replaceModeGroup = document.getElementById('detail-po-replace-mode');
     const detailUploadBlock = document.getElementById('detail-po-upload');
     const detailUploadLabel = document.getElementById('detail-upload-label');
     const detailUploadForm = document.getElementById('detail-upload-form');
@@ -596,18 +601,22 @@
         detailUploadError.textContent = '';
         detailUploadForm.reset();
 
-        if (p.has_po) {
+        // A project holds any number of PO documents; the upload form is
+        // always there, adding the first or another one.
+        activePoDocId = null;
+        detailUploadBlock.classList.remove('hidden');
+        if (p.po_doc_count || p.has_po) {
             detailPoBlock.classList.remove('hidden');
             detailPoBlock.open = false; // reference detail — folded until asked for
-            detailUploadBlock.classList.add('hidden');
-            detailPoFilename.textContent = p.po_filename;
-            detailPoLink.href = `/api/projects/${p.id}/po`;
+            detailPoFilename.textContent = p.po_doc_count > 1
+                ? `${p.po_doc_count} documents` : (p.po_filename || '');
+            detailPoDocs.innerHTML = '';
             poAdmin.classList.remove('hidden');
             exitPoEditForm();
             loadPoGist(p.id);
+            detailUploadLabel.textContent = 'Add another PO document';
         } else {
             detailPoBlock.classList.add('hidden');
-            detailUploadBlock.classList.remove('hidden');
             poAdmin.classList.add('hidden');
             detailUploadLabel.textContent = `Upload PO document for "${p.stem_name}"`;
         }
@@ -1478,6 +1487,53 @@
     })();
 
     let currentPo = null;
+    // The PO document the admin actions (reprocess / replace / edit / remove)
+    // act on. Only chosen by hand when the project has more than one.
+    let activePoDocId = null;
+
+    const poDocs = () => (currentPo && Array.isArray(currentPo.documents)) ? currentPo.documents : [];
+    const activePoDoc = () => poDocs().find(d => d.id === activePoDocId) || null;
+    const poDocName = (d, i) => d.label || d.po_number || d.po_filename || `Document ${i + 1}`;
+
+    // The document list in the PO fold, and the picker in the edit panel.
+    function renderPoDocs() {
+        const docs = poDocs();
+        if (!docs.some(d => d.id === activePoDocId)) activePoDocId = docs.length ? docs[0].id : null;
+        detailPoFilename.textContent = docs.length > 1
+            ? `${docs.length} documents` : (docs[0] ? (docs[0].po_filename || poDocName(docs[0], 0)) : '');
+        detailPoDocs.innerHTML = docs.map((d, i) => {
+            const name = poDocName(d, i);
+            const meta = [d.po_number && d.po_number !== name ? `PO ${d.po_number}` : '',
+                          d.po_date ? fmtDate(d.po_date) : '',
+                          d.po_filename && d.po_filename !== name ? d.po_filename : '',
+                          d.extraction_status === 'failed' ? 'not read yet' : '']
+                .filter(Boolean).map(escapeHtml).join(' · ');
+            const view = d.has_file
+                ? `<a class="proj-secondary-btn" href="/api/projects/${activeProjectId}/po?doc=${d.id}&v=${encodeURIComponent(d.updated_at || '')}" target="_blank" rel="noopener">View</a>`
+                : '<span class="proj-po-doc-meta">typed in</span>';
+            return `<li class="proj-po-doc">
+                <span class="proj-po-doc-main">
+                    <span class="proj-po-doc-name">${escapeHtml(String(name))}</span>
+                    ${meta ? `<span class="proj-po-doc-meta">${meta}</span>` : ''}
+                </span>
+                <span class="proj-po-doc-value">${formatINR(d.total_value || 0)}</span>
+                ${view}
+            </li>`;
+        }).join('') + (docs.length > 1
+            ? `<li class="proj-po-docs-total"><span>All ${docs.length} purchase orders</span><span>${formatINR(currentPo.total_value || 0)}</span></li>`
+            : '');
+        poDocPick.classList.toggle('hidden', docs.length < 2);
+        poDocSelect.innerHTML = docs.map((d, i) =>
+            `<option value="${d.id}" ${d.id === activePoDocId ? 'selected' : ''}>${escapeHtml(String(poDocName(d, i)))} — ${formatINR(d.total_value || 0)}</option>`).join('');
+        poRemoveBtn.classList.toggle('hidden', !docs.length);
+        reprocessBtn.disabled = !(activePoDoc() && activePoDoc().has_file);
+    }
+
+    poDocSelect.addEventListener('change', () => {
+        activePoDocId = Number(poDocSelect.value) || null;
+        exitPoEditForm();
+        reprocessBtn.disabled = !(activePoDoc() && activePoDoc().has_file);
+    });
 
     // ── Render the extracted PO gist ───────────────────
     function loadPoGist(projectId) {
@@ -1496,6 +1552,26 @@
     }
 
     function renderPoGist(po) {
+        renderPoDocs();
+        if (po && Array.isArray(po.documents) && po.documents.length > 1) {
+            // Several orders: the headline adds them up, then each document's
+            // own reading follows under its name.
+            gistEl.innerHTML = `
+                <div class="proj-gist-header">
+                    <span class="proj-field-label">Purchase orders (${po.documents.length})</span>
+                </div>
+                <div class="proj-gist-rows" data-gist-rows>${poGistRowsHtml(po)}</div>
+                ${po.documents.map((d, i) => `
+                    <div class="proj-po-doc-section">
+                        <span class="proj-field-label">${escapeHtml(String(poDocName(d, i)))}${d.extraction_status === 'manual' ? ' <span class="proj-gist-tag">manually edited</span>' : ''}</span>
+                        ${d.extraction_status === 'failed'
+                            ? `<div class="proj-gist-failed">Couldn't auto-read this PO${d.extraction_error ? ` (${escapeHtml(d.extraction_error)})` : ''}. Pick it under <strong>Edit</strong> to reprocess it or enter its values.</div>`
+                            : (renderPoLineItems(d.line_items) || `<p class="proj-note">${formatINR(d.total_value || 0)} — no line items read.</p>`)}
+                    </div>`).join('')}
+                ${renderLedger(LEDGERS.variation, po)}
+                ${renderLedger(LEDGERS.actual, po)}`;
+            return;
+        }
         if (!po) {
             gistEl.innerHTML = `<div class="proj-gist-empty">Not processed yet. Click <strong>Reprocess</strong> to extract the PO values.</div>`;
             return;
@@ -2688,6 +2764,8 @@
         try {
             const res = await fetch(`/api/projects/${activeProjectId}/process-po`, {
                 method: 'POST', credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ doc_id: activePoDocId }),
             });
             const data = await res.json().catch(() => ({}));
             currentPo = data.po || null;
@@ -2708,7 +2786,10 @@
     // Split out from the button so a replacement that couldn't be auto-read can
     // drop the user straight into the form, on the figures they now have to type.
     function openPoEditForm() {
-        const po = currentPo || {};
+        // The values belong to one document; with a single one that is the
+        // whole PO, so the two readings agree.
+        const po = activePoDoc() || currentPo || {};
+        editForm.label.value = po.label ?? '';
         editForm.total_value.value = po.total_value ?? '';
         editForm.po_number.value = po.po_number ?? '';
         editForm.po_date.value = VismaDate.iso(po.po_date);
@@ -2773,7 +2854,11 @@
 
     replaceBtn.addEventListener('click', () => {
         replaceForm.reset();
-        replaceCurrent.textContent = detailPoFilename.textContent || 'the file on record';
+        const doc = activePoDoc();
+        replaceCurrent.textContent = (doc && (doc.po_filename || doc.label)) || 'the file on record';
+        // The ledgers belong to the whole project, so "a different PO" (which
+        // clears them) only makes sense while there is one document.
+        replaceModeGroup.classList.toggle('hidden', poDocs().length > 1);
         renderPoReplaceEffect();
         // The gist sits in a fold that starts closed, and you can't judge which
         // document this is without seeing the one already read.
@@ -2793,6 +2878,8 @@
         if (!activeProjectId) return;
         editError.classList.add('hidden');
         const payload = {
+            doc_id: activePoDocId,
+            label: editForm.label.value,
             total_value: editForm.total_value.value,
             po_number: editForm.po_number.value,
             po_date: editForm.po_date.value,
@@ -2847,7 +2934,7 @@
             replaceError.classList.remove('hidden');
             return;
         }
-        const mode = replaceMode();
+        const mode = poDocs().length > 1 ? 'revision' : replaceMode();
         const phrase = poLedgerPhrase(poLedgerCounts());
         // Wiping a ledger is the one irreversible thing in this flow, so it is
         // named out loud, with its count, before it happens.
@@ -2860,6 +2947,7 @@
         const fd = new FormData();
         fd.append('po_file', replaceInput.files[0]);
         fd.append('mode', mode);
+        if (activePoDocId) fd.append('doc_id', activePoDocId);
 
         const btn = document.getElementById('detail-po-replace-submit');
         const orig = btn.textContent;
@@ -2878,13 +2966,9 @@
             // Past here the swap has stuck whether or not the AI could read the
             // file, so the panel shows the new document either way — leaving
             // the old name up would misattribute whatever figures are on screen.
-            const proj = data.project || {};
-            if (proj.po_filename) {
-                detailPoFilename.textContent = proj.po_filename;
-                // Same URL, a different file behind it now: bust the browser's
-                // copy so "View PO document" can't serve the superseded one.
-                detailPoLink.href = `/api/projects/${activeProjectId}/po?v=${Date.now()}`;
-            }
+            // The document list re-renders from the response; each "View" link
+            // carries the document's updated_at, so the browser can't serve
+            // the superseded file from cache.
             currentPo = data.po || null;
             setPoAdminView('actions');
             renderPoGist(currentPo);
@@ -2919,6 +3003,33 @@
         }
     });
 
+    // ── Remove one PO document ─────────────────────
+    poRemoveBtn.addEventListener('click', async () => {
+        const doc = activePoDoc();
+        if (!activeProjectId || !doc) return;
+        const i = poDocs().indexOf(doc);
+        if (!confirm(`Remove "${poDocName(doc, i)}" (${formatINR(doc.total_value || 0)}) from this project?\n\n`
+                     + `Its figures leave the contract. The file itself is kept.`)) return;
+        poRemoveBtn.disabled = true;
+        try {
+            const res = await fetch(`/api/projects/${activeProjectId}/po-docs/${doc.id}`, {
+                method: 'DELETE', credentials: 'same-origin',
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                showToast(data.message || data.error || `Failed (HTTP ${res.status})`, 'error');
+                return;
+            }
+            await loadProjects();
+            openDetail(activeProjectId);
+            showToast('PO document removed.');
+        } catch (err) {
+            showToast(`Network error: ${err.message}`, 'error');
+        } finally {
+            poRemoveBtn.disabled = false;
+        }
+    });
+
     detailUploadForm.addEventListener('submit', async (e) => {
         e.preventDefault();
         if (!activeProjectId) return;
@@ -2932,6 +3043,7 @@
         }
         const fd = new FormData();
         fd.append('po_file', detailPoInput.files[0]);
+        if (detailPoLabel.value.trim()) fd.append('label', detailPoLabel.value.trim());
 
         const btn = detailUploadForm.querySelector('button[type="submit"]');
         btn.disabled = true;
@@ -2950,12 +3062,19 @@
                 btn.textContent = 'Upload PO';
                 return;
             }
-            closeModal(detailModal);
-            showToast('PO uploaded successfully.');
+            // Stay on the project: the new document joins the list, and the
+            // contract (which now includes it) is re-read everywhere.
             await loadProjects();
+            openDetail(activeProjectId);
+            if (data.doc_id) activePoDocId = data.doc_id;
+            detailPoBlock.open = true;
+            showToast(data.po && data.po.extraction_status === 'failed'
+                ? "PO added, but it couldn't be read — enter its values under Edit."
+                : 'PO added.', data.po && data.po.extraction_status === 'failed' ? 'error' : 'success');
         } catch (err) {
             detailUploadError.textContent = `Network error: ${err.message}`;
             detailUploadError.classList.remove('hidden');
+        } finally {
             btn.disabled = false;
             btn.textContent = 'Upload PO';
         }

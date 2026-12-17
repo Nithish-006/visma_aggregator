@@ -599,7 +599,6 @@ window.ProjectGlance = (function () {
 
     function poBreakdownHtml(po) {
         if (!po) return `<p class="proj-tab-empty">No purchase order or contract entries recorded for this project yet.</p>`;
-        const items = Array.isArray(po.line_items) ? po.line_items : [];
         const vars = Array.isArray(po.variations) ? po.variations : [];
         const acts = Array.isArray(po.actuals) ? po.actuals : [];
         const vt = po.variation_totals || null;
@@ -607,37 +606,51 @@ window.ProjectGlance = (function () {
 
         // The PO's own line items name their columns differently from a ledger
         // entry (amount vs basic_amount), so both are mapped onto one shape.
-        const poRows = items.map(it => ({
-            description: it.description, quantity: it.quantity, unit: it.unit,
-            rate: it.rate, basic: it.amount, tax: it.tax_amount,
-            total: (Number(it.amount) || 0) + (Number(it.tax_amount) || 0),
-        }));
         const ledRows = (list) => list.map(v => ({
             description: v.description, quantity: v.quantity, unit: v.unit,
             rate: v.rate, basic: v.basic_amount, tax: v.tax_amount,
             total: v.total_amount,
         }));
-
+        // One table per PO document. A PO with no extracted line items still
+        // has its header totals, and saying so beats an empty table pretending
+        // nothing was recorded.
+        function poDocTable(doc, totalLabel) {
+            const docItems = Array.isArray(doc.line_items) ? doc.line_items : [];
+            const rows = docItems.map(it => ({
+                description: it.description, quantity: it.quantity, unit: it.unit,
+                rate: it.rate, basic: it.amount, tax: it.tax_amount,
+                total: (Number(it.amount) || 0) + (Number(it.tax_amount) || 0),
+            }));
+            const totals = { taxable: doc.taxable_value, tax: doc.total_tax, total: doc.total_value };
+            if (rows.length) return pobTable(rows, totals, totalLabel);
+            if (!(Number(doc.total_value) || docItems.length)) return '';
+            return `
+                <dl class="proj-recv proj-pob-bare">
+                    <div class="proj-recv-row"><dt>Basic</dt><dd>${poNum(doc.taxable_value)}</dd></div>
+                    <div class="proj-recv-row"><dt>GST</dt><dd>${poNum(doc.total_tax)}</dd></div>
+                    <div class="proj-recv-row is-net"><dt>${totalLabel}</dt><dd>${poNum(doc.total_value)}</dd></div>
+                </dl>`;
+        }
         const poTotals = {
             taxable: po.taxable_value, tax: po.total_tax, total: po.total_value,
         };
-        const hasPoDoc = Number(po.total_value) || items.length;
-        const poBadge = po.po_number ? `PO ${escapeHtml(String(po.po_number))}` : '';
-        // A PO with no extracted line items still has its header totals, and
-        // saying so beats an empty table pretending nothing was recorded.
-        const poTable = poRows.length
-            ? pobTable(poRows, poTotals, `Purchase order total`)
-            : (hasPoDoc ? pobTable([], null, '') + `
-                <dl class="proj-recv proj-pob-bare">
-                    <div class="proj-recv-row"><dt>Basic</dt><dd>${poNum(po.taxable_value)}</dd></div>
-                    <div class="proj-recv-row"><dt>GST</dt><dd>${poNum(po.total_tax)}</dd></div>
-                    <div class="proj-recv-row is-net"><dt>Purchase order total</dt><dd>${poNum(po.total_value)}</dd></div>
-                </dl>` : '');
+        const docs = Array.isArray(po.documents) ? po.documents : [];
+        const docName = (d, i) => d.label || d.po_number || d.po_filename || `Document ${i + 1}`;
+        const poSections = docs.length > 1
+            ? docs.map((d, i) => pobSection(`Purchase order ${i + 1} of ${docs.length}`,
+                    escapeHtml(String(docName(d, i))), poDocTable(d, 'Purchase order total'),
+                    'Nothing could be read from this document.')).join('') + `
+                <div class="proj-pob-force">
+                    <span class="proj-balance-k">All purchase orders</span>
+                    <span class="proj-balance-v">${poNum(po.total_value)}</span>
+                </div>`
+            : pobSection('Purchase order', po.po_number ? `PO ${escapeHtml(String(po.po_number))}` : '',
+                    poDocTable(po, 'Purchase order total'),
+                    'No purchase order recorded — this contract was entered by hand.');
 
         const inForce = po.final || po.revised || poTotals;
         return `
-            ${pobSection('Purchase order', poBadge, poTable,
-                         'No purchase order recorded — this contract was entered by hand.')}
+            ${poSections}
             ${vars.length ? pobSection('Variations', `${vars.length} agreed`,
                          pobTable(ledRows(vars), vt, 'Variations total'), '', 'is-var') : ''}
             ${acts.length ? pobSection('Actuals', `${acts.length} measured`,
@@ -647,8 +660,9 @@ window.ProjectGlance = (function () {
                 <span class="proj-balance-v">${poNum(inForce.total_value)}</span>
                 <p class="proj-cap">${acts.length
                     ? 'Actuals replace the purchase order and any variations.'
-                    : (vars.length ? 'Purchase order plus the variations agreed against it.'
-                                   : 'The purchase order as recorded.')}</p>
+                    : (vars.length ? `${docs.length > 1 ? 'The purchase orders' : 'Purchase order'} plus the variations agreed against ${docs.length > 1 ? 'them' : 'it'}.`
+                                   : (docs.length > 1 ? 'The purchase orders as recorded, added together.'
+                                                      : 'The purchase order as recorded.'))}</p>
             </div>`;
     }
 

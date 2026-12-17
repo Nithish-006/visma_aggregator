@@ -669,6 +669,70 @@ html, body {
     border-radius: 10px;
 }
 
+/* PO documents: one row each, the contract is their sum */
+.proj-po-docs {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+}
+.proj-po-doc {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    padding: 0.65rem 0.9rem;
+    background: var(--proj-surface);
+    border: 1px solid var(--proj-border);
+    border-radius: 10px;
+}
+.proj-po-doc-main { flex: 1; min-width: 0; }
+.proj-po-doc-name {
+    display: block;
+    color: var(--proj-text);
+    font-size: 0.9rem;
+    font-weight: 600;
+    word-break: break-word;
+}
+.proj-po-doc-meta {
+    display: block;
+    color: var(--proj-text-muted);
+    font-size: 0.78rem;
+    word-break: break-word;
+}
+.proj-po-doc-value {
+    color: var(--proj-text);
+    font-size: 0.9rem;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+.proj-po-docs-total {
+    display: flex;
+    justify-content: space-between;
+    padding: 0.4rem 0.9rem 0;
+    color: var(--proj-text);
+    font-size: 0.9rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+.proj-po-doc-pick {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    margin: 0.5rem 0 0.75rem;
+}
+.proj-po-doc-section { margin-top: 1rem; }
+.proj-po-doc-section > .proj-field-label { display: block; margin-bottom: 0.35rem; }
+.proj-danger-btn { color: var(--proj-danger); }
+#detail-upload-form .proj-input { margin-top: 0.5rem; width: 100%; }
+@media (max-width: 640px) {
+    /* Name and details take the full row; value and View sit beneath. */
+    .proj-po-doc { flex-wrap: wrap; row-gap: 0.5rem; }
+    .proj-po-doc-main { flex-basis: 100%; }
+    .proj-po-doc-value { margin-right: auto; }
+}
+
 .proj-po-filename {
     flex: 1;
     word-break: break-word;

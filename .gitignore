@@ -29,6 +29,7 @@ scripts/vendor_backfill_*.csv
 scripts/vendor_unify_*.csv
 scripts/disregard_changes_*.csv
 scripts/disregard_pairs.json
+scripts/merge_changes_*.csv
 
 # Streamlit
 .streamlit/

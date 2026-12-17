@@ -657,7 +657,11 @@ def export_single_project_summary(project_id):
     kv_row(ws, r, 'PO Date', po_gist.get('po_date') or '—'); r += 1
     kv_row(ws, r, 'Client', po_gist.get('client_name') or '—'); r += 1
     kv_row(ws, r, 'Currency', po_gist.get('currency') or 'INR'); r += 1
-    kv_row(ws, r, 'PO Document', project.get('po_filename') or po_gist.get('source_filename') or '—'); r += 1
+    po_docs = po_gist.get('documents') or []
+    kv_row(ws, r, 'PO Documents' if len(po_docs) > 1 else 'PO Document',
+           ', '.join(d.get('label') or d.get('po_filename') or f"Document {i + 1}"
+                     for i, d in enumerate(po_docs))
+           or project.get('po_filename') or '—'); r += 1
     if po_gist.get('extraction_status'):
         kv_row(ws, r, 'Extraction Status', str(po_gist.get('extraction_status'))); r += 1
     r += 1

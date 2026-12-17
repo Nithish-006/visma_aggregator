@@ -13,7 +13,7 @@
     <!-- project_glance.* is shared with the project summary page and must load
          first: it owns the --proj-* aliases projects.css builds on. -->
     <link rel="stylesheet" href="{{ url_for('static', filename='project_glance.css') }}?v=14">
-    <link rel="stylesheet" href="{{ url_for('static', filename='projects.css') }}?v=29">
+    <link rel="stylesheet" href="{{ url_for('static', filename='projects.css') }}?v=31">
     <link rel="stylesheet" href="{{ url_for('static', filename='hig.css') }}?v=15">
     <link rel="stylesheet" href="{{ url_for('static', filename='glass.css') }}?v=7">
     <link rel="stylesheet" href="{{ url_for('static', filename='module_nav.css') }}?v=2">
@@ -154,9 +154,8 @@
                             <span id="detail-po-filename" class="proj-po-filename"></span>
                         </summary>
                         <div class="proj-fold-body">
-                            <div class="proj-po-row">
-                                <a id="detail-po-link" class="proj-secondary-btn" href="#" target="_blank" rel="noopener">View PO document</a>
-                            </div>
+                            <!-- One row per PO document; the contract adds them up. -->
+                            <ul id="detail-po-docs" class="proj-po-docs"></ul>
                             <div id="detail-po-gist" class="proj-po-gist">
                                 <div class="proj-gist-loading">Loading PO details…</div>
                             </div>
@@ -221,9 +220,17 @@
                         <!-- PO admin (only when a PO exists) -->
                         <div id="detail-po-admin" class="proj-edit-row proj-po-admin hidden">
                             <span class="proj-field-label">Purchase order</span>
+                            <!-- Which document the actions below act on (only when there are several) -->
+                            <label id="detail-po-doc-pick" class="proj-po-doc-pick hidden">
+                                <span class="proj-field-label">Document</span>
+                                <select id="detail-po-doc-select" class="proj-input"></select>
+                            </label>
                             <!-- Inline edit form (hidden until "Edit values" clicked) -->
                             <form id="detail-po-edit-form" class="proj-po-edit hidden">
                                 <div class="proj-gist-grid">
+                                    <label class="proj-gist-grid-wide">Document name <span class="proj-optional">(optional — e.g. Lobby platform)</span>
+                                        <input name="label" type="text" maxlength="255" class="proj-input">
+                                    </label>
                                     <label>Total project value (₹)
                                         <input name="total_value" type="number" step="0.01" min="0" class="proj-input">
                                     </label>
@@ -302,7 +309,7 @@
                                 </p>
 
                                 <span class="proj-field-label">Which document is this?</span>
-                                <div class="proj-type-toggle proj-type-toggle--full proj-po-mode" role="radiogroup" aria-label="Replacement kind">
+                                <div id="detail-po-replace-mode" class="proj-type-toggle proj-type-toggle--full proj-po-mode" role="radiogroup" aria-label="Replacement kind">
                                     <label class="proj-type-option">
                                         <input type="radio" name="po_replace_mode" value="revision" checked>
                                         <span>Revision of this PO</span>
@@ -329,9 +336,10 @@
                             <div id="detail-po-actions" class="proj-po-actions">
                                 <button type="button" id="detail-po-reprocess" class="proj-secondary-btn">Reprocess PO</button>
                                 <button type="button" id="detail-po-replace-btn" class="proj-secondary-btn">Replace document</button>
+                                <button type="button" id="detail-po-remove-btn" class="proj-secondary-btn proj-danger-btn">Remove document</button>
                                 <button type="button" id="detail-po-edit-btn" class="proj-primary-btn">Edit PO values</button>
                             </div>
-                            <p class="proj-note"><strong>Reprocess</strong> re-reads the file already on record, <strong>Replace document</strong> swaps in a revised or different PO and re-reads that, and <strong>Edit PO values</strong> corrects the figures by hand.</p>
+                            <p class="proj-note"><strong>Reprocess</strong> re-reads the file already on record, <strong>Replace document</strong> swaps in a revised or different PO and re-reads that, <strong>Remove document</strong> takes it off the project, and <strong>Edit PO values</strong> corrects the figures by hand. To add another order to this project, use <strong>Add another PO</strong> below.</p>
                         </div>
                     </div>
 
@@ -339,6 +347,7 @@
                         <p class="proj-field-label" id="detail-upload-label">Upload PO document</p>
                         <form id="detail-upload-form">
                             <input id="detail-po-input" name="po_file" class="proj-file-input" type="file" accept=".pdf,.png,.jpg,.jpeg,.xlsx,.xls,.docx,.doc" required>
+                            <input id="detail-po-label" name="label" type="text" maxlength="255" class="proj-input" placeholder="Document name (optional) — e.g. Lobby platform">
                             <div class="proj-modal-footer">
                                 <button type="button" class="proj-secondary-btn" data-close="project-detail-modal">Close</button>
                                 <button type="submit" class="proj-primary-btn">Upload PO</button>
@@ -457,8 +466,8 @@
     <!-- Toast -->
     <div id="proj-toast" class="proj-toast hidden"></div>
 
-    <script src="{{ url_for('static', filename='project_glance.js') }}?v=13"></script>
-    <script src="{{ url_for('static', filename='projects.js') }}?v=28"></script>
+    <script src="{{ url_for('static', filename='project_glance.js') }}?v=14"></script>
+    <script src="{{ url_for('static', filename='projects.js') }}?v=29"></script>
     {{ mnav.panel(request.path) }}
     <script src="{{ url_for('static', filename='module_nav.js') }}?v=1"></script>
 </body>

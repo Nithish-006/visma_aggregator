@@ -68,7 +68,7 @@ def _po_summary_for_response(project_id):
     actuals = db_manager.list_po_ledger(project_id, 'actual')
     if not po and not variations and not actuals:
         return None
-    po = po or {'project_id': project_id, 'line_items': [],
+    po = po or {'project_id': project_id, 'line_items': [], 'documents': [],
                 'taxable_value': 0, 'total_tax': 0, 'total_value': 0}
     po['variations'] = variations
     po['variation_totals'] = _ledger_totals(variations)
@@ -125,8 +125,8 @@ def _discard_po_upload(abs_path):
             pass
 
 
-def _run_po_extraction(project_id, abs_path, filename, *, force=False):
-    """Extract a PO's gist and upsert into project_pos.
+def _run_po_extraction(project_id, doc_id, abs_path, filename, *, force=False):
+    """Extract one PO document's gist into its project_pos row.
 
     Never raises: a failed/unavailable extraction is recorded as status
     'failed' so the uploaded file is still kept and the user can reprocess
@@ -141,7 +141,7 @@ def _run_po_extraction(project_id, abs_path, filename, *, force=False):
     if result.get('success'):
         data = result.get('data', {})
         db_manager.upsert_project_po(
-            project_id, data,
+            project_id, data, doc_id=doc_id,
             model=result.get('model'),
             status='success',
             error=None,
@@ -151,7 +151,7 @@ def _run_po_extraction(project_id, abs_path, filename, *, force=False):
         )
     else:
         db_manager.upsert_project_po(
-            project_id, {},
+            project_id, {}, doc_id=doc_id,
             model=None,
             status='failed',
             error=result.get('error', 'extraction failed'),
@@ -355,7 +355,7 @@ def api_create_project():
         po_rel_path = os.path.relpath(po_save_path, Config.UPLOAD_FOLDER).replace('\\', '/')
         file.save(po_save_path)
 
-    ok, err = db_manager.create_project(project_id, stem, po_filename, po_rel_path, project_type)
+    ok, err = db_manager.create_project(project_id, stem, None, None, project_type)
     if not ok:
         if po_save_path and os.path.exists(po_save_path):
             try:
@@ -370,7 +370,12 @@ def api_create_project():
 
     po_summary = None
     if po_save_path:
-        po_summary = _run_po_extraction(project_id, po_save_path, po_filename, force=True)
+        doc_id, err = db_manager.add_project_po_doc(project_id, po_filename, po_rel_path)
+        if err:
+            print(f"[!] Project {project_id} created but its PO was not attached: {err}")
+        else:
+            po_summary = _run_po_extraction(project_id, doc_id, po_save_path, po_filename,
+                                            force=True)
 
     return jsonify({
         'success': True,
@@ -925,34 +930,58 @@ def api_export_project(project_id):
     return export_single_project_summary(project_id)
 
 
+def _po_doc_error(err):
+    """A per-document action that couldn't tell which document it meant."""
+    if err == 'doc_id_required':
+        return jsonify({'error': err, 'message': 'This project has several PO documents; '
+                                                 'say which one.'}), 400
+    if err == 'no_document':
+        return jsonify({'error': 'no_po', 'message': 'No PO is attached yet — upload one instead.'}), 400
+    return jsonify({'error': 'not_found', 'message': 'That PO document no longer exists.'}), 404
+
+
 @bp.route('/api/projects/<int:project_id>/upload-po', methods=['POST'])
 @login_required
 def api_upload_project_po(project_id):
-    """Attach a PO file to an existing project that has no PO yet."""
+    """Add a PO document to a project. A project can hold any number: another
+    order on the same job adds to the contract (see get_project_po)."""
     project = db_manager.get_project(project_id)
     if not project:
         return jsonify({'error': 'not_found'}), 404
-    if project['has_po']:
-        return jsonify({'error': 'po_already_attached',
-                        'message': 'This project already has a PO; editing is disabled.'}), 409
 
     po_save_path, po_rel_path, po_filename = _save_po_upload(
         project_id, request.files.get('po_file'))
     if po_save_path is None:
         return jsonify({'error': po_filename}), 400
 
-    ok, err = db_manager.attach_project_po(project_id, po_filename, po_rel_path)
-    if not ok:
+    doc_id, err = db_manager.add_project_po_doc(
+        project_id, po_filename, po_rel_path, label=request.form.get('label'))
+    if err:
         _discard_po_upload(po_save_path)
         return jsonify({'error': err or 'attach_failed'}), 409
 
-    po_summary = _run_po_extraction(project_id, po_save_path, po_filename, force=True)
+    po_summary = _run_po_extraction(project_id, doc_id, po_save_path, po_filename, force=True)
 
     return jsonify({
         'success': True,
+        'doc_id': doc_id,
         'project': db_manager.get_project(project_id),
         'po': po_summary,
     })
+
+
+@bp.route('/api/projects/<int:project_id>/po-docs/<int:doc_id>', methods=['DELETE'])
+@login_required
+def api_delete_project_po_doc(project_id, doc_id):
+    """Take one PO document off a project. Its figures leave the contract; the
+    file itself stays on disk."""
+    ok, err = db_manager.delete_project_po_doc(project_id, doc_id)
+    if not ok:
+        if err == 'not_found':
+            return _po_doc_error(err)
+        return jsonify({'error': 'delete_failed', 'message': err}), 400
+    return jsonify({'success': True, 'project': db_manager.get_project(project_id),
+                    'po': _po_summary_for_response(project_id)})
 
 
 # What replacing a PO document means for the ledgers hanging off it. Both are
@@ -966,7 +995,10 @@ def api_upload_project_po(project_id):
 #   new       a different order supersedes this one. Its variations and actuals
 #             restated the OLD contract's scope and would silently restate the
 #             new one, so they are cleared — the replacement starts from the
-#             document, with nothing carried over.
+#             document, with nothing carried over. The ledgers belong to the
+#             project, not to one document, so this is only offered while the
+#             project has a single document; with several, a superseded order
+#             is replaced as a revision or removed.
 PO_REPLACE_MODES = ('revision', 'new')
 
 
@@ -983,22 +1015,26 @@ def api_replace_project_po(project_id):
     project = db_manager.get_project(project_id)
     if not project:
         return jsonify({'error': 'not_found'}), 404
-    if not project.get('po_path'):
-        return jsonify({'error': 'no_po',
-                        'message': 'No PO is attached yet — upload one instead.'}), 400
+    doc_id, derr = db_manager.resolve_po_doc_id(project_id, request.form.get('doc_id'))
+    if derr:
+        return _po_doc_error(derr)
 
     mode = (request.form.get('mode') or 'revision').strip().lower()
     if mode not in PO_REPLACE_MODES:
         return jsonify({'error': 'invalid_mode',
                         'message': "mode must be 'revision' or 'new'."}), 400
+    if mode == 'new' and project.get('po_doc_count', 0) > 1:
+        return jsonify({'error': 'invalid_mode',
+                        'message': 'This project has several PO documents, so its variations '
+                                   'and actuals are not cleared by replacing one of them.'}), 400
 
     po_save_path, po_rel_path, po_filename = _save_po_upload(
         project_id, request.files.get('po_file'))
     if po_save_path is None:
         return jsonify({'error': po_filename}), 400
 
-    old_path, err = db_manager.replace_project_po_file(
-        project_id, po_filename, po_rel_path)
+    old_path, err = db_manager.replace_project_po_doc_file(
+        project_id, doc_id, po_filename, po_rel_path)
     if err:
         _discard_po_upload(po_save_path)
         return jsonify({'error': 'replace_failed', 'message': err}), 400
@@ -1015,7 +1051,7 @@ def api_replace_project_po(project_id):
             if cerr:
                 print(f"[!] Could not clear {kind}s for project {project_id}: {cerr}")
 
-    po_summary = _run_po_extraction(project_id, po_save_path, po_filename, force=True)
+    po_summary = _run_po_extraction(project_id, doc_id, po_save_path, po_filename, force=True)
 
     # A document we could not read is reported as a failure even though the swap
     # itself stuck: "View PO document" now serves the new file, so its figures
@@ -1024,6 +1060,7 @@ def api_replace_project_po(project_id):
     failed = bool(po_summary and po_summary.get('extraction_status') == 'failed')
     return jsonify({
         'success': not failed,
+        'doc_id': doc_id,
         'mode': mode,
         'cleared': cleared,
         'project': db_manager.get_project(project_id),
@@ -1192,13 +1229,17 @@ def api_admin_uppercase_stems():
 @bp.route('/api/projects/<int:project_id>/po', methods=['GET'])
 @login_required
 def api_download_project_po(project_id):
-    project = db_manager.get_project(project_id)
-    if not project or not project.get('po_path'):
+    """Serve a PO document: ?doc=<id>, or the project's first one."""
+    docs = [d for d in db_manager.list_project_po_docs(project_id) if d.get('po_path')]
+    want = request.args.get('doc')
+    doc = next((d for d in docs if str(d['id']) == str(want)), None) if want else \
+        (docs[0] if docs else None)
+    if not doc:
         return jsonify({'error': 'not_found'}), 404
-    abs_path = os.path.join(Config.UPLOAD_FOLDER, project['po_path'])
+    abs_path = os.path.join(Config.UPLOAD_FOLDER, doc['po_path'])
     if not os.path.exists(abs_path):
         return jsonify({'error': 'file_missing_on_disk'}), 410
-    return send_file(abs_path, as_attachment=False, download_name=project['po_filename'])
+    return send_file(abs_path, as_attachment=False, download_name=doc['po_filename'])
 
 
 @bp.route('/api/projects/<int:project_id>/po-data', methods=['GET'])
@@ -1215,19 +1256,26 @@ def api_get_project_po_data(project_id):
 @bp.route('/api/projects/<int:project_id>/process-po', methods=['POST'])
 @login_required
 def api_process_project_po(project_id):
-    """(Re)run AI extraction on a project's already-attached PO file."""
+    """(Re)run AI extraction on one already-attached PO document."""
     project = db_manager.get_project(project_id)
     if not project:
         return jsonify({'error': 'not_found'}), 404
-    if not project.get('po_path'):
-        return jsonify({'error': 'no_po', 'message': 'No PO file is attached to this project.'}), 400
+    body = request.get_json(silent=True) or {}
+    doc_id, derr = db_manager.resolve_po_doc_id(
+        project_id, body.get('doc_id', request.args.get('doc_id')))
+    if derr:
+        return _po_doc_error(derr)
+    doc = next(d for d in db_manager.list_project_po_docs(project_id) if d['id'] == doc_id)
+    if not doc.get('po_path'):
+        return jsonify({'error': 'no_po', 'message': 'This PO has no file to read; '
+                                                     'its values were typed in.'}), 400
 
-    abs_path = os.path.join(Config.UPLOAD_FOLDER, project['po_path'])
+    abs_path = os.path.join(Config.UPLOAD_FOLDER, doc['po_path'])
     if not os.path.exists(abs_path):
         return jsonify({'error': 'file_missing_on_disk'}), 410
 
     po_summary = _run_po_extraction(
-        project_id, abs_path, project.get('po_filename') or os.path.basename(abs_path),
+        project_id, doc_id, abs_path, doc.get('po_filename') or os.path.basename(abs_path),
         force=True,
     )
     failed = po_summary and po_summary.get('extraction_status') == 'failed'
@@ -1253,11 +1301,20 @@ def api_update_project_po_data(project_id):
     if not project:
         return jsonify({'error': 'not_found'}), 404
 
-    fields = request.get_json(silent=True) or {}
-    ok, err = db_manager.update_project_po_fields(project_id, fields)
+    fields = dict(request.get_json(silent=True) or {})
+    doc_id = fields.pop('doc_id', None)
+    if doc_id not in (None, ''):
+        doc_id, derr = db_manager.resolve_po_doc_id(project_id, doc_id)
+        if derr:
+            return _po_doc_error(derr)
+    else:
+        doc_id = None
+    ok, err = db_manager.update_project_po_fields(project_id, fields, doc_id=doc_id)
     if not ok:
         if err == 'no_editable_fields':
             return jsonify({'error': err, 'message': 'No editable fields supplied.'}), 400
+        if err in ('doc_id_required', 'not_found'):
+            return _po_doc_error(err)
         return jsonify({'error': 'update_failed', 'message': err}), 400
     return jsonify({'success': True, 'po': _po_summary_for_response(project_id)})
 
