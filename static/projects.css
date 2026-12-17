@@ -2342,3 +2342,35 @@ html, body {
 /* -- Add another PO (edit panel) --------------------------------------- */
 #detail-po-add-form .proj-po-replace-file + .proj-po-replace-file { margin-top: 0.85rem; }
 .proj-po-admin[data-view="add"] .proj-po-doc-pick { display: none; }
+
+/* -- Tables fill the sheet ---------------------------------------------- */
+/* The sheet is a fixed height, so a capped table (340px) left the lower part
+   of the Bills / Expenses / Labour views empty. When the visible view is one
+   of those tables, the tab panel and its sub-view take exactly the body's
+   remaining height and the table takes what's left of that, scrolling inside
+   it (its header row is already sticky). A short table keeps its natural
+   height. Phones are left alone: there the tables become cards and the
+   body itself scrolls, which already uses the whole sheet. */
+@media (min-width: 641px) {
+    .proj-modal-card--detail .proj-modal-body:has(> .proj-tab-panel:not(.hidden) > [data-subtab-panel]:not(.hidden) > .proj-li-scroll--tall) {
+        display: flex;
+        flex-direction: column;
+    }
+    .proj-modal-card--detail .proj-tab-panel:not(.hidden):has(> [data-subtab-panel]:not(.hidden) > .proj-li-scroll--tall) {
+        flex: 1 1 0;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+    }
+    .proj-modal-card--detail .proj-tab-panel > [data-subtab-panel]:not(.hidden):has(> .proj-li-scroll--tall) {
+        flex: 1 1 0;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+    }
+    .proj-modal-card--detail [data-subtab-panel] > .proj-li-scroll--tall {
+        flex: 0 1 auto;
+        min-height: 0;
+        max-height: none;
+    }
+}
